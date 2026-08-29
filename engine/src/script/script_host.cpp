@@ -1,0 +1,1773 @@
+// script_host.cpp — Phase 3: embedded CPython scripting host.
+//
+// Registers a `sg` module (background/show/say/menu/end/log) and drives the
+// script's generator `main()` via .send(). Interaction objects yielded by
+// sg.say()/sg.menu() pause the script until ScriptHost::advance() resumes it.
+// All Python calls happen on the main thread, which owns the GIL after
+// Py_Initialize(), so no extra locking is needed.
+//
+// Phase 6: enriched sg.* API — audio control, hide, wait, fade, shake,
+// text speed, random utilities.
+
+#include "sunset/script/script_host.h"
+
+#include <set>
+#include <map>
+
+#include <Python.h>
+
+#include <spdlog/spdlog.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <cstdlib>
+
+namespace sunset {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+// Python APIs expect filenames in UTF-8: Py_CompileString decodes its
+// `filename` argument with PyUnicode_DecodeFSDefault (UTF-8 on Windows),
+// and PyUnicode_FromString assumes UTF-8. On a GBK console the paths this
+// host receives are ANSI bytes, so convert before handing them to Python.
+std::string ansi_to_utf8(const std::string& s) {
+#ifdef _WIN32
+    if (s.empty()) return s;
+    const int wn = MultiByteToWideChar(CP_ACP, 0, s.data(),
+                                       static_cast<int>(s.size()), nullptr, 0);
+    if (wn <= 0) return s;
+    std::wstring w(static_cast<size_t>(wn), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), w.data(), wn);
+    const int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), wn,
+                                       nullptr, 0, nullptr, nullptr);
+    if (un <= 0) return s;
+    std::string out(static_cast<size_t>(un), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, out.data(), un, nullptr, nullptr);
+    return out;
+#else
+    return s;  // POSIX paths are already UTF-8
+#endif
+}
+
+}  // namespace
+
+struct ScriptHostImpl {
+    PyObject* main_gen   = nullptr;  // generator returned by main()
+    bool      waiting    = false;
+    bool      finished   = false;
+    std::string last_err;
+    std::string script_path;
+
+    // Scene state written by sg.* calls.
+    std::string bg, ch;
+    float ch_x = 0.06f;
+    float ch_h = 0.72f;
+    std::string speaker, line;
+    std::string prompt;
+    std::vector<std::string> choices;
+    bool menu_flag = false;
+    int  cursor    = 0;
+
+    // ---- Phase 6: enriched API state -------------------------------------
+
+    // Audio command queue (single-entry, consumed by runtime each frame).
+    std::string bgm_cmd;       // "play:/path" / "stop" / ""
+    float       bgm_cmd_vol = 1.0f;
+    std::string sfx_cmd;       // "play:/path" / ""
+    float       sfx_cmd_vol = 1.0f;
+    std::string voice_cmd;     // "play:/path" / ""  (Phase G3: character voice)
+    float       master_vol = 1.0f;
+
+    // Timer-based interaction.
+    double wait_timer  = 0.0;   // seconds remaining
+    bool   wait_flag   = false;
+
+    // Screen effects.
+    float fade_alpha   = 0.0f;  // 0 = transparent, 1 = opaque
+    float fade_r       = 0.0f;
+    float fade_g       = 0.0f;
+    float fade_b       = 0.0f;
+    double fade_timer  = 0.0;
+    double fade_dur    = 0.0;
+    bool   fade_active = false;
+    bool   fade_fade_in = false;  // true = fading in (alpha->0), false = fading out (alpha->1)
+    bool   fade_crossfade = false;  // true = crossfade old->new bg (no solid black)
+    std::string fade_prev_bg;       // bg displayed at t=0 of a crossfade
+    std::string fade_new_bg;        // bg displayed at t=1 (committed at completion)
+
+    double shake_timer = 0.0;
+    double shake_dur   = 0.0;
+    float  shake_intensity = 0.0f;
+    bool   shake_active = false;
+    float  shake_off_x = 0.0f;
+    float  shake_off_y = 0.0f;
+
+    // Text speed.
+    float  text_speed = 0.0f;  // 0 = instant
+
+    // ---- Phase 7: enhanced API state -------------------------------------
+
+    // Font command queue (single-entry).
+    std::string font_cmd;       // "path|size_px" or ""
+    float       font_cmd_size = 26.0f;
+
+    // Window title command queue.
+    std::string window_title_cmd;  // new title or ""
+
+    // Background color.
+    float bg_r = 0.02f;
+    float bg_g = 0.03f;
+    float bg_b = 0.06f;
+
+    // Window dimensions (pushed by the runtime each frame; default 1280x720).
+    int window_w = 1280;
+    int window_h = 720;
+
+    // Screenshot request.
+    std::string screenshot_cmd;  // path or ""
+
+    // Auto-advance.
+    int auto_adv_ms = 0;  // 0 = disabled
+
+    // Character position override.
+    bool   char_override = false;
+    float  char_ox = 0.0f;
+    float  char_oy = 0.0f;
+    float  char_oh = 0.0f;
+
+    // ---- Phase 10: save / load (replay) state ----------------------------
+    int  step_index_ = 0;             // current interaction index (1-based)
+    std::vector<int> choice_path_;     // menu choices made so far
+
+    // ---- label / jump control flow (Phase B) ----------------------------
+    std::string jump_target_;   // non-empty while fast-forwarding to a label
+    bool        replaying_ = false;  // true while replay_to() fast-forwards
+
+    // ---- call / return subroutines (Phase B2) ---------------------------
+    std::vector<CallFrame> call_stack_;  // LIFO return addresses
+    bool        preserve_call_stack_ = false;  // keep stack across internal restarts
+
+    // ---- packaging model (Phase F): load source -------------------------
+    bool        from_package_ = false;  // true when loaded from a game.pyd
+    std::string pkg_path_;     // path to the compiled game.pyd container
+    std::string pkg_module_;   // module imported for the entry (e.g. "script.main")
+
+    // ---- Phase G2: player read flags ------------------------------------
+    std::set<int> read_steps_;  // steps actually seen during normal play
+
+    // ---- Phase G3: script variables -------------------------------------
+    std::map<std::string, long> vars_;  // author flags / route values
+
+    // Set by a menu interaction that carries a `var=` argument; when the next
+    // advance(choice) arrives with choice >= 0 the chosen index is recorded
+    // into vars_[pending_menu_var] before the generator resumes.
+    std::string pending_menu_var;
+};
+
+namespace {
+
+ScriptHostImpl* g_impl = nullptr;
+ScriptHost*     g_host = nullptr;  // current ScriptHost instance (for sg.jump re-entry)
+
+// Strong reference to the sg module (kept alive independently of sys.modules
+// so the script globals injection below can never miss it).
+PyObject* g_sg_module = nullptr;
+
+// ---------------------------------------------------------------------------
+// sg.* module functions
+// ---------------------------------------------------------------------------
+PyObject* sg_background(PyObject*, PyObject* args) {
+    const char* path = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &path)) return nullptr;
+    if (g_impl) g_impl->bg = path ? path : "";
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_show(PyObject*, PyObject* args, PyObject* kw) {
+    const char* path = nullptr;
+    double x = 0.06, h = 0.72;
+    static const char* kwlist[] = {"path", "x", "h", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|dd", (char**)kwlist,
+                                     &path, &x, &h)) {
+        return nullptr;
+    }
+    if (g_impl) {
+        g_impl->ch  = path ? path : "";
+        g_impl->ch_x = static_cast<float>(x);
+        g_impl->ch_h = static_cast<float>(h);
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_say(PyObject*, PyObject* args) {
+    const char* who = nullptr;
+    const char* text = nullptr;
+    if (!PyArg_ParseTuple(args, "ss", &who, &text)) {
+        spdlog::warn("[Script] sg.say parse failed (args type '{}', size {})",
+                     args ? Py_TYPE(args)->tp_name : "<null>",
+                     args && PyTuple_Check(args) ? PyTuple_Size(args) : -1);
+        return nullptr;
+    }
+    PyErr_Clear();
+    return Py_BuildValue("(sss)", "say", who ? who : "", text ? text : "");
+}
+
+PyObject* sg_menu(PyObject*, PyObject* args, PyObject* kw) {
+    const char* prompt = nullptr;
+    PyObject* list = nullptr;
+    const char* var = nullptr;  // optional: auto-record the chosen index
+    static const char* kwlist[] = {"prompt", "choices", "var", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sO|s", (char**)kwlist,
+                                     &prompt, &list, &var)) {
+        return nullptr;
+    }
+    if (!PyList_Check(list)) {
+        PyErr_SetString(PyExc_TypeError, "menu choices must be a list");
+        return nullptr;
+    }
+    const Py_ssize_t n = PyList_Size(list);
+    PyObject* tup = PyTuple_New(n);
+    if (!tup) return nullptr;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* item = PyList_GetItem(list, i);  // borrowed
+        // Keep as str object so step_generator can use PyUnicode_AsUTF8().
+        Py_INCREF(item);
+        PyTuple_SetItem(tup, i, item);  // steals reference
+    }
+    PyErr_Clear();
+    return Py_BuildValue("(ssOs)", "menu", prompt ? prompt : "", tup,
+                         var ? var : "");
+}
+
+// ---- Phase G3: script variables -------------------------------------------
+// `yield sg.set_var(name, value)` — recorded in the engine's variable table.
+// The engine handles it without pausing (like a label marker), so it neither
+// creates a player-visible step nor breaks step alignment during replay.
+PyObject* sg_set_var(PyObject*, PyObject* args) {
+    const char* name = nullptr;
+    long value = 0;
+    if (!PyArg_ParseTuple(args, "sL", &name, &value)) return nullptr;
+    PyErr_Clear();
+    return Py_BuildValue("(ssL)", "setvar", name ? name : "", value);
+}
+
+// `sg.get_var(name)` / `sg.var(name)` — synchronous read of the table, so
+// authors can write plain-Python conditionals:
+//     if sg.get_var("route") == 1: yield sg.jump("good")
+// During a replay the table is rebuilt by the re-executed set_var()s, so the
+// branch taken is identical to the original playthrough.
+PyObject* sg_get_var(PyObject*, PyObject* args) {
+    const char* name = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
+    PyErr_Clear();
+    if (!g_impl || !name) return PyLong_FromLong(0);
+    auto it = g_impl->vars_.find(name);
+    return PyLong_FromLong(it != g_impl->vars_.end() ? it->second : 0);
+}
+
+// ---- Phase B: label / jump control flow -----------------------------------
+// Both return a sentinel interaction object that the engine handles specially:
+//   ("label", name) — a no-op marker; the engine records it and keeps stepping
+//                      without pausing the script.
+//   ("jump",  name) — transfers control to the named label by restarting the
+//                      script and fast-forwarding to that label.
+PyObject* sg_label(PyObject*, PyObject* args) {
+    const char* name = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
+    PyErr_Clear();
+    // A label is normally a PLAIN call (`sg.label("sub")`, return value
+    // discarded), not a yield — so the C++ side never sees it as an
+    // interaction. When we are fast-forwarding toward an active jump/call
+    // target, reaching this line IS the landing point: clear jump_target_
+    // so the fast-forward loop stops right after the label instead of
+    // running past it (through any trailing ret()/end()) and tripping the
+    // 1<<20 safety guard with a stale waiting=false state.
+    if (g_impl && name && !g_impl->jump_target_.empty() &&
+        g_impl->jump_target_ == name) {
+        g_impl->jump_target_.clear();
+    }
+    return Py_BuildValue("(ss)", "label", name ? name : "");
+}
+
+PyObject* sg_jump(PyObject*, PyObject* args) {
+    const char* name = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
+    PyErr_Clear();
+    return Py_BuildValue("(ss)", "jump", name ? name : "");
+}
+
+// ---- Phase B2: call / return subroutines ---------------------------------
+// Both yield a sentinel the engine handles specially:
+//   ("call",  name) — push a return frame, then transfer to `name` (restart +
+//                     fast-forward to the label), exactly like jump but with a
+//                     recorded resume point.
+//   ("return",)      — pop the top return frame and resume just after the
+//                     matching call. `return` is a Python keyword, so the API
+//                     is exposed as `sg.ret()` (with `sg.return_()` as an alias).
+PyObject* sg_call(PyObject*, PyObject* args) {
+    const char* name = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
+    PyErr_Clear();
+    return Py_BuildValue("(ss)", "call", name ? name : "");
+}
+
+PyObject* sg_ret(PyObject*, PyObject*) {
+    PyErr_Clear();
+    return Py_BuildValue("(s)", "return");
+}
+
+PyObject* sg_end(PyObject*, PyObject*) {
+    PyErr_Clear();
+    return Py_BuildValue("(s)", "end");
+}
+
+PyObject* sg_log(PyObject*, PyObject* args) {
+    const char* msg = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &msg)) return nullptr;
+    spdlog::info("[Script] {}", msg ? msg : "");
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// ===========================================================================
+// Phase 6: enriched API
+// ===========================================================================
+
+// ---- Audio control --------------------------------------------------------
+
+PyObject* sg_play_bgm(PyObject*, PyObject* args, PyObject* kw) {
+    const char* path = nullptr;
+    double vol = 1.0;
+    PyObject* loop = Py_True;
+    static const char* kwlist[] = {"path", "volume", "loop", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|dO", (char**)kwlist,
+                                     &path, &vol, &loop)) {
+        return nullptr;
+    }
+    if (g_impl && path) {
+        g_impl->bgm_cmd = "play:" + std::string(path);
+        g_impl->bgm_cmd_vol = static_cast<float>(vol);
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_stop_bgm(PyObject*, PyObject*) {
+    if (g_impl) g_impl->bgm_cmd = "stop";
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_play_sfx(PyObject*, PyObject* args, PyObject* kw) {
+    const char* path = nullptr;
+    double vol = 1.0;
+    static const char* kwlist[] = {"path", "volume", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|d", (char**)kwlist,
+                                     &path, &vol)) {
+        return nullptr;
+    }
+    if (g_impl && path) {
+        g_impl->sfx_cmd = "play:" + std::string(path);
+        g_impl->sfx_cmd_vol = static_cast<float>(vol);
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_set_volume(PyObject*, PyObject* args) {
+    double vol = 1.0;
+    if (!PyArg_ParseTuple(args, "d", &vol)) return nullptr;
+    if (g_impl) g_impl->master_vol = static_cast<float>((std::min)(1.0, (std::max)(0.0, vol)));
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// Phase G3: character voice. One-shot, immediately played by the runtime via
+// a dedicated voice channel (new voice replaces the previous one). A sync
+// side-effect (like sg.background) so replay re-executes it identically.
+PyObject* sg_voice(PyObject*, PyObject* args) {
+    const char* path = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &path)) return nullptr;
+    if (g_impl && path) g_impl->voice_cmd = "play:" + std::string(path);
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_stop_audio(PyObject*, PyObject*) {
+    if (g_impl) {
+        g_impl->bgm_cmd = "stop";
+        g_impl->sfx_cmd = "";
+        g_impl->voice_cmd = "";
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// ---- Character / scene ----------------------------------------------------
+
+PyObject* sg_hide(PyObject*, PyObject*) {
+    if (g_impl) {
+        g_impl->ch.clear();
+        g_impl->ch_x = 0.06f;
+        g_impl->ch_h = 0.72f;
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// ---- Timing (yield-based) -------------------------------------------------
+
+PyObject* sg_wait(PyObject*, PyObject* args) {
+    double secs = 0.0;
+    if (!PyArg_ParseTuple(args, "d", &secs)) return nullptr;
+    if (secs < 0.0) secs = 0.0;
+    PyErr_Clear();
+    return Py_BuildValue("(sd)", "wait", secs);
+}
+
+// ---- Screen effects (yield-based) -----------------------------------------
+
+PyObject* sg_fade_out(PyObject*, PyObject* args, PyObject* kw) {
+    double secs = 0.5;
+    double r = 0.0, g = 0.0, b = 0.0;
+    static const char* kwlist[] = {"duration", "r", "g", "b", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|dddd", (char**)kwlist,
+                                     &secs, &r, &g, &b)) {
+        return nullptr;
+    }
+    if (secs < 0.001) secs = 0.001;
+    PyErr_Clear();
+    return Py_BuildValue("(sdddd)", "fade_out", secs, r, g, b);
+}
+
+PyObject* sg_fade_in(PyObject*, PyObject* args, PyObject* kw) {
+    double secs = 0.5;
+    static const char* kwlist[] = {"duration", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|d", (char**)kwlist, &secs)) {
+        return nullptr;
+    }
+    if (secs < 0.001) secs = 0.001;
+    PyErr_Clear();
+    return Py_BuildValue("(sd)", "fade_in", secs);
+}
+
+PyObject* sg_shake(PyObject*, PyObject* args, PyObject* kw) {
+    double secs = 0.3;
+    double intensity = 5.0;
+    static const char* kwlist[] = {"duration", "intensity", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|dd", (char**)kwlist,
+                                     &secs, &intensity)) {
+        return nullptr;
+    }
+    if (secs < 0.001) secs = 0.001;
+    if (intensity < 0.0) intensity = 0.0;
+    PyErr_Clear();
+    return Py_BuildValue("(sdd)", "shake", secs, intensity);
+}
+
+// ---- Utility --------------------------------------------------------------
+
+PyObject* sg_set_text_speed(PyObject*, PyObject* args) {
+    double speed = 0.0;
+    if (!PyArg_ParseTuple(args, "d", &speed)) return nullptr;
+    if (g_impl) g_impl->text_speed = static_cast<float>((std::max)(0.0, speed));
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_random_int(PyObject*, PyObject* args) {
+    int lo = 0, hi = 100;
+    if (!PyArg_ParseTuple(args, "|ii", &lo, &hi)) return nullptr;
+    if (lo > hi) std::swap(lo, hi);
+    if (lo == hi) { PyErr_Clear(); return PyLong_FromLong(lo); }
+    PyErr_Clear();
+    return PyLong_FromLong(lo + std::rand() % (hi - lo + 1));
+}
+
+PyObject* sg_random_float(PyObject*, PyObject* args) {
+    double lo = 0.0, hi = 1.0;
+    if (!PyArg_ParseTuple(args, "|dd", &lo, &hi)) return nullptr;
+    if (lo > hi) std::swap(lo, hi);
+    const double val = lo + static_cast<double>(std::rand()) / RAND_MAX * (hi - lo);
+    PyErr_Clear();
+    return PyFloat_FromDouble(val);
+}
+
+// ---- Phase 7: enhanced API ------------------------------------------------
+
+PyObject* sg_set_font(PyObject*, PyObject* args) {
+    const char* path = nullptr;
+    double size = 26.0;
+    if (!PyArg_ParseTuple(args, "s|d", &path, &size)) return nullptr;
+    if (g_impl && path) {
+        g_impl->font_cmd = path;
+        g_impl->font_cmd_size = static_cast<float>((std::max)(8.0, size));
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_set_window_title(PyObject*, PyObject* args) {
+    const char* title = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &title)) return nullptr;
+    if (g_impl && title) g_impl->window_title_cmd = title;
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_set_background_color(PyObject*, PyObject* args) {
+    double r = 0.0, g = 0.0, b = 0.0;
+    if (!PyArg_ParseTuple(args, "ddd", &r, &g, &b)) return nullptr;
+    if (g_impl) {
+        g_impl->bg_r = static_cast<float>((std::max)(0.0, (std::min)(1.0, r)));
+        g_impl->bg_g = static_cast<float>((std::max)(0.0, (std::min)(1.0, g)));
+        g_impl->bg_b = static_cast<float>((std::max)(0.0, (std::min)(1.0, b)));
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_get_window_size(PyObject* /*self*/, PyObject* /*args*/) {
+    // Read from the impl's window_w/window_h (pushed by the runtime). The
+    // global pointer is non-null while Python is alive.
+    PyErr_Clear();
+    if (g_impl) return Py_BuildValue("(ii)", g_impl->window_w, g_impl->window_h);
+    return Py_BuildValue("(ii)", 1280, 720);
+}
+
+PyObject* sg_set_auto_advance(PyObject*, PyObject* args) {
+    int ms = 0;
+    if (!PyArg_ParseTuple(args, "i", &ms)) return nullptr;
+    if (g_impl) g_impl->auto_adv_ms = (std::max)(0, ms);
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_screenshot(PyObject*, PyObject* args) {
+    const char* path = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &path)) return nullptr;
+    if (g_impl && path) g_impl->screenshot_cmd = path;
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_get_script_path(PyObject*, PyObject* /*args*/) {
+    if (g_impl) {
+        PyErr_Clear();
+        return PyUnicode_FromString(g_impl->script_path.c_str());
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_set_character_pos(PyObject*, PyObject* args) {
+    double x = 0.0, y = 0.0, h = 0.72;
+    if (!PyArg_ParseTuple(args, "ddd", &x, &y, &h)) return nullptr;
+    if (g_impl) {
+        g_impl->char_override = true;
+        g_impl->char_ox = static_cast<float>((std::max)(0.0, (std::min)(1.0, x)));
+        g_impl->char_oy = static_cast<float>((std::max)(0.0, (std::min)(1.0, y)));
+        g_impl->char_oh = static_cast<float>((std::max)(0.01, (std::min)(1.0, h)));
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_transition(PyObject*, PyObject* args) {
+    const char* type = nullptr;
+    double duration = 0.5;
+    const char* target = nullptr;
+    if (!PyArg_ParseTuple(args, "s|ds", &type, &duration, &target)) return nullptr;
+    if (duration < 0.001) duration = 0.001;
+    PyErr_Clear();
+    // target (optional) is the incoming background for a true crossfade:
+    //   sg.transition("crossfade", 1.0, "new.png")
+    return Py_BuildValue("(ssds)", "transition", type ? type : "crossfade",
+                         duration, target ? target : "");
+}
+
+PyMethodDef sg_methods[] = {
+    {"background",    sg_background,    METH_VARARGS,
+     "Set the background image path."},
+    {"show",          (PyCFunction)sg_show, METH_VARARGS | METH_KEYWORDS,
+     "Show a character sprite (path, x=0.06, h=0.72)."},
+    {"say",           sg_say,           METH_VARARGS,
+     "Dialogue line; yield this value."},
+    {"menu",          (PyCFunction)sg_menu, METH_VARARGS | METH_KEYWORDS,
+     "Choice menu (prompt, choices, var=None); yield this value."},
+    {"choice",        (PyCFunction)sg_menu, METH_VARARGS | METH_KEYWORDS,
+     "Alias for menu()."},
+    {"set_var",       sg_set_var,       METH_VARARGS,
+     "Set a script variable (name, value); yield this value."},
+    {"get_var",       sg_get_var,       METH_VARARGS,
+     "Read a script variable (name) -> int, 0 if unset."},
+    {"var",           sg_get_var,       METH_VARARGS,
+     "Alias for get_var()."},
+    {"label",         sg_label,         METH_VARARGS,
+     "Mark a jump target (yield this)."},
+    {"jump",          sg_jump,          METH_VARARGS,
+     "Jump to a label (yield this)."},
+    {"call",          sg_call,          METH_VARARGS,
+     "Call a subroutine at a label (yield this)."},
+    {"ret",           sg_ret,           METH_NOARGS,
+     "Return from a called subroutine (yield this)."},
+    {"return_",       sg_ret,           METH_NOARGS,
+     "Alias for ret()."},
+    {"end",           sg_end,           METH_NOARGS,
+     "End the script."},
+    {"log",           sg_log,           METH_VARARGS,
+     "Log a message to the engine console."},
+
+    // Phase 6: audio control
+    {"play_bgm",      (PyCFunction)sg_play_bgm,  METH_VARARGS | METH_KEYWORDS,
+     "Play background music (path, volume=1.0, loop=True)."},
+    {"stop_bgm",      sg_stop_bgm,      METH_NOARGS,
+     "Stop background music."},
+    {"play_sfx",      (PyCFunction)sg_play_sfx,  METH_VARARGS | METH_KEYWORDS,
+     "Play a sound effect (path, volume=1.0)."},
+    {"voice",         sg_voice,         METH_VARARGS,
+     "Play a character voice line (path); one-shot voice channel."},
+    {"play_voice",    sg_voice,         METH_VARARGS,
+     "Alias for voice()."},
+    {"set_volume",    sg_set_volume,    METH_VARARGS,
+     "Set master volume 0.0..1.0."},
+    {"stop_audio",    sg_stop_audio,    METH_NOARGS,
+     "Stop all audio."},
+
+    // Phase 6: character / scene
+    {"hide",          sg_hide,          METH_NOARGS,
+     "Hide the character sprite."},
+
+    // Phase 6: timing (yield-based)
+    {"wait",          sg_wait,          METH_VARARGS,
+     "Wait for N seconds (yield this value)."},
+
+    // Phase 6: screen effects (yield-based)
+    {"fade_out",      (PyCFunction)sg_fade_out, METH_VARARGS | METH_KEYWORDS,
+     "Fade to color (duration=0.5, r=0, g=0, b=0). Yield this value."},
+    {"fade_in",       (PyCFunction)sg_fade_in,  METH_VARARGS | METH_KEYWORDS,
+     "Fade in from black (duration=0.5). Yield this value."},
+    {"shake",         (PyCFunction)sg_shake,    METH_VARARGS | METH_KEYWORDS,
+     "Screen shake (duration=0.3, intensity=5.0). Yield this value."},
+
+    // Phase 6: utility
+    {"set_text_speed", sg_set_text_speed, METH_VARARGS,
+     "Set text speed in chars/second (0 = instant)."},
+    {"random_int",    sg_random_int,    METH_VARARGS,
+     "Random integer in [lo, hi] (default 0..100)."},
+    {"random_float",  sg_random_float,  METH_VARARGS,
+     "Random float in [lo, hi] (default 0..1)."},
+
+    // Phase 7: enhanced API
+    {"set_font",              sg_set_font,              METH_VARARGS,
+     "Change font at runtime (path, size=26)."},
+    {"set_window_title",      sg_set_window_title,      METH_VARARGS,
+     "Set the window title (title)."},
+    {"set_background_color",  sg_set_background_color,  METH_VARARGS,
+     "Set background color (r, g, b in 0..1)."},
+    {"get_window_size",       sg_get_window_size,       METH_NOARGS,
+     "Get window dimensions (width, height)."},
+    {"set_auto_advance",      sg_set_auto_advance,      METH_VARARGS,
+     "Set auto-advance delay in ms (0 = disabled)."},
+    {"screenshot",            sg_screenshot,            METH_VARARGS,
+     "Save a screenshot to the given path."},
+    {"get_script_path",       sg_get_script_path,       METH_NOARGS,
+     "Get the current script file path."},
+    {"set_character_pos",     sg_set_character_pos,     METH_VARARGS,
+     "Set character position (x, y, h in 0..1)."},
+    {"transition",            sg_transition,            METH_VARARGS,
+     "Scene transition (type, duration). Yield this value."},
+
+    {nullptr, nullptr, 0, nullptr},
+};
+
+PyModuleDef sg_module_def = {
+    PyModuleDef_HEAD_INIT,
+    "sg",
+    "SunsetGal script API (Phase 6).",
+    -1,
+    sg_methods,
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// ScriptHost
+// ---------------------------------------------------------------------------
+ScriptHost::ScriptHost() { g_host = this; }
+ScriptHost::~ScriptHost() {
+    if (g_host == this) g_host = nullptr;
+    shutdown();
+}
+
+bool ScriptHost::init() {
+    impl_ = std::make_unique<ScriptHostImpl>();
+
+    if (!Py_IsInitialized()) {
+        Py_Initialize();
+    }
+    if (!Py_IsInitialized()) {
+        spdlog::error("[Script] Py_Initialize failed");
+        return false;
+    }
+
+    PyObject* module = PyModule_Create(&sg_module_def);
+    if (!module) {
+        PyErr_Print();
+        return false;
+    }
+    // Register as a top-level module in sys.modules so `import sg` and
+    // PyImport_ImportModule("sg") both resolve it.
+    PyObject* sys_modules = PySys_GetObject("modules");  // borrowed
+    if (sys_modules) {
+        PyDict_SetItemString(sys_modules, "sg", module);
+    }
+    g_sg_module = module;      // strong extra ref for script-globals injection
+    Py_INCREF(g_sg_module);
+    Py_DECREF(module);  // module stays alive via sys.modules + g_sg_module
+
+    g_impl = impl_.get();
+    spdlog::info("[Script] Python {} embedded", Py_GetVersion());
+    return true;
+}
+
+void ScriptHost::shutdown() {
+    if (!impl_) return;
+    Py_XDECREF(impl_->main_gen);
+    impl_->main_gen = nullptr;
+    Py_XDECREF(g_sg_module);
+    g_sg_module = nullptr;
+    g_impl = nullptr;
+    if (Py_IsInitialized()) {
+        Py_Finalize();
+    }
+    impl_.reset();
+}
+
+namespace {
+
+// Record that the generator reached a pausing interaction. During replay /
+// jump / call fast-forwards (replaying_ or jump_target_ set) the player never
+// actually saw the line, so it must NOT be marked read — otherwise skip mode
+// would fast-forward through brand-new content right after a save/load.
+inline void note_interaction(ScriptHostImpl& d) {
+    d.step_index_++;
+    if (!d.replaying_ && d.jump_target_.empty()) d.read_steps_.insert(d.step_index_);
+}
+
+// Drive the generator until it yields an interaction object (or ends).
+void step_generator(ScriptHostImpl& d, int choice) {
+    int rc = choice;
+    // A choice being sent to a waiting menu: record it into the menu's var
+    // slot (if any) BEFORE resuming the generator, so the auto-recorded
+    // variable is identical during normal play and replay.
+    if (rc >= 0 && !d.pending_menu_var.empty()) {
+        d.vars_[d.pending_menu_var] = rc;
+        d.pending_menu_var.clear();
+    }
+    for (;;) {
+        PyObject* arg = (rc >= 0) ? PyLong_FromLong(rc) : Py_NewRef(Py_None);
+        PyObject* res = PyObject_CallMethod(d.main_gen, "send", "O", arg);
+        Py_DECREF(arg);
+        rc = -1;  // subsequent iterations have no menu choice to send back
+
+        if (!res) {
+            if (PyErr_ExceptionMatches(PyExc_StopIteration)) {
+                PyErr_Clear();
+                d.finished = true;
+                d.waiting = false;
+                d.menu_flag = false;
+                spdlog::info("[Script] script finished");
+            } else {
+                PyErr_Print();
+                d.last_err = "script raised an exception";
+                d.finished = true;
+                d.waiting = false;
+            }
+            return;
+        }
+
+        // If .send() succeeded but there is a stale exception left on the thread
+        // state (e.g. from the yield-from protocol in Python 3.10), clear it so
+        // that subsequent sg.* calls do not trip the "returned a result with an
+        // exception set" guard.
+        if (PyErr_Occurred()) {
+            spdlog::debug("[Script] step_generator cleared stale exception after .send()");
+            PyErr_Clear();
+        }
+
+        // Expected interaction objects: ("say", who, text) / ("menu", prompt,
+        // (choices...)) / ("end",) / ("wait", secs) / ("fade_out", ...) /
+        // ("fade_in", secs) / ("shake", secs, intensity) / ("label", name) /
+        // ("jump", name).
+        if (PyTuple_Check(res) && PyTuple_Size(res) >= 1) {
+            PyObject* kind_obj = PyTuple_GetItem(res, 0);
+            const char* kind = PyUnicode_AsUTF8(kind_obj);
+            if (kind) {
+                const std::string k(kind);
+                if (k == "say" && PyTuple_Size(res) >= 3) {
+                    const char* who  = PyUnicode_AsUTF8(PyTuple_GetItem(res, 1));
+                    const char* text = PyUnicode_AsUTF8(PyTuple_GetItem(res, 2));
+                    d.speaker = who  ? who  : "";
+                    d.line    = text ? text : "";
+                    d.menu_flag = false;
+                    note_interaction(d);
+                    d.waiting = true;
+                    Py_DECREF(res);
+                    return;
+                }
+                if (k == "menu" && PyTuple_Size(res) >= 3) {
+                    const char* p = PyUnicode_AsUTF8(PyTuple_GetItem(res, 1));
+                    d.prompt = p ? p : "";
+                    d.choices.clear();
+                    PyObject* lst = PyTuple_GetItem(res, 2);
+                    if (PyTuple_Check(lst)) {
+                        const Py_ssize_t n = PyTuple_Size(lst);
+                        for (Py_ssize_t i = 0; i < n; ++i) {
+                            const char* cs = PyUnicode_AsUTF8(PyTuple_GetItem(lst, i));
+                            d.choices.emplace_back(cs ? cs : "");
+                        }
+                    }
+                    // Optional var= argument: auto-record the chosen index.
+                    d.pending_menu_var.clear();
+                    if (PyTuple_Size(res) >= 4) {
+                        const char* var = PyUnicode_AsUTF8(PyTuple_GetItem(res, 3));
+                        if (var && var[0]) d.pending_menu_var = var;
+                    }
+                    d.cursor = 0;
+                    d.menu_flag = true;
+                    note_interaction(d);
+                    d.waiting = true;
+                    Py_DECREF(res);
+                    return;
+                }
+                if (k == "setvar" && PyTuple_Size(res) >= 3) {
+                    // Phase G3: variable assignment — no player-visible step,
+                    // keep driving the generator (like a label marker).
+                    const char* name = PyUnicode_AsUTF8(PyTuple_GetItem(res, 1));
+                    const long value = PyLong_AsLong(PyTuple_GetItem(res, 2));
+                    if (name && name[0]) d.vars_[name] = value;
+                    Py_DECREF(res);
+                    continue;
+                }
+                if (k == "end") {
+                    // During a replay / fast-forward (jump or call), `end` only
+                    // terminates the *main* flow; a subroutine placed after it is
+                    // still reachable via call(), so keep stepping instead of
+                    // setting finished (which would abort the fast-forward before
+                    // the target label is reached).
+                    d.waiting = false;
+                    d.menu_flag = false;
+                    d.line.clear();
+                    Py_DECREF(res);
+                    if (d.replaying_) continue;  // keep stepping past end toward the target label
+                    d.finished = true;
+                    return;
+                }
+                // ---- Phase 6: timer-based interactions --------------------
+                if (k == "wait" && PyTuple_Size(res) >= 2) {
+                    const double secs = PyFloat_AsDouble(PyTuple_GetItem(res, 1));
+                    d.wait_timer = (std::max)(0.0, secs);
+                    d.wait_flag  = d.wait_timer > 0.0;
+                    note_interaction(d);
+                    d.waiting    = d.wait_flag;
+                    d.menu_flag  = false;
+                    Py_DECREF(res);
+                    return;
+                }
+                if (k == "fade_out" && PyTuple_Size(res) >= 5) {
+                    const double secs = PyFloat_AsDouble(PyTuple_GetItem(res, 1));
+                    const double r = PyFloat_AsDouble(PyTuple_GetItem(res, 2));
+                    const double g = PyFloat_AsDouble(PyTuple_GetItem(res, 3));
+                    const double b = PyFloat_AsDouble(PyTuple_GetItem(res, 4));
+                    d.fade_dur   = (std::max)(0.001, secs);
+                    d.fade_timer = d.fade_dur;
+                    d.fade_r = static_cast<float>(r);
+                    d.fade_g = static_cast<float>(g);
+                    d.fade_b = static_cast<float>(b);
+                    d.fade_alpha = 0.0f;
+                    d.fade_fade_in = false;  // fading out → alpha goes to 1
+                    d.fade_active = true;
+                    note_interaction(d);
+                    d.waiting = true;
+                    d.menu_flag = false;
+                    Py_DECREF(res);
+                    return;
+                }
+                if (k == "fade_in" && PyTuple_Size(res) >= 2) {
+                    const double secs = PyFloat_AsDouble(PyTuple_GetItem(res, 1));
+                    d.fade_dur   = (std::max)(0.001, secs);
+                    d.fade_timer = d.fade_dur;
+                    d.fade_r = 0.0f;
+                    d.fade_g = 0.0f;
+                    d.fade_b = 0.0f;
+                    d.fade_alpha = 1.0f;
+                    d.fade_fade_in = true;  // fading in → alpha goes to 0
+                    d.fade_active = true;
+                    note_interaction(d);
+                    d.waiting = true;
+                    d.menu_flag = false;
+                    Py_DECREF(res);
+                    return;
+                }
+                if (k == "shake" && PyTuple_Size(res) >= 3) {
+                    const double secs = PyFloat_AsDouble(PyTuple_GetItem(res, 1));
+                    const double intensity = PyFloat_AsDouble(PyTuple_GetItem(res, 2));
+                    d.shake_dur   = (std::max)(0.001, secs);
+                    d.shake_timer = d.shake_dur;
+                    d.shake_intensity = static_cast<float>(intensity);
+                    d.shake_active = true;
+                    note_interaction(d);
+                    d.waiting = true;
+                    d.menu_flag = false;
+                    Py_DECREF(res);
+                    return;
+                }
+                // ---- Phase 7: transition (yield-based) --------------------
+                if (k == "transition" && PyTuple_Size(res) >= 3) {
+                    const char* ttype = PyUnicode_AsUTF8(PyTuple_GetItem(res, 1));
+                    const double secs = PyFloat_AsDouble(PyTuple_GetItem(res, 2));
+                    const char* target = (PyTuple_Size(res) >= 4)
+                        ? PyUnicode_AsUTF8(PyTuple_GetItem(res, 3)) : nullptr;
+                    const bool cross = ttype && std::strcmp(ttype, "crossfade") == 0
+                                       && target && target[0] != '\0';
+                    // Reuse the fade system. A crossfade with a target blends the
+                    // OLD background out while the NEW one fades in (no black).
+                    // Without a target it behaves like fade_to_black.
+                    d.fade_dur   = (std::max)(0.001, secs);
+                    d.fade_timer = d.fade_dur;
+                    d.fade_r = 0.0f;
+                    d.fade_g = 0.0f;
+                    d.fade_b = 0.0f;
+                    d.fade_alpha = 0.0f;
+                    if (cross) {
+                        d.fade_crossfade = true;
+                        d.fade_prev_bg = d.bg;     // currently displayed bg
+                        d.fade_new_bg  = target;   // incoming bg
+                        d.fade_fade_in = false;
+                    } else {
+                        d.fade_crossfade = false;
+                        d.fade_fade_in = false;   // solid fade toward black
+                    }
+                    d.fade_active = true;
+                    note_interaction(d);
+                    d.waiting = true;
+                    d.menu_flag = false;
+                    Py_DECREF(res);
+                    return;
+                }
+                // ---- Phase B: label / jump control flow ------------------
+                if (k == "label" && PyTuple_Size(res) >= 2) {
+                    const char* name = PyUnicode_AsUTF8(PyTuple_GetItem(res, 1));
+                    const std::string lname = name ? name : "";
+                    if (!d.jump_target_.empty() && d.jump_target_ == lname) {
+                        // Reached the active jump destination: stop fast-
+                        // forwarding and land on the next real interaction after
+                        // the label (drive past it).
+                        d.jump_target_.clear();
+                        Py_DECREF(res);
+                        continue;
+                    }
+                    // A label is otherwise a no-op marker: keep stepping to the
+                    // next interaction without pausing the script.
+                    Py_DECREF(res);
+                    continue;
+                }
+                if (k == "jump" && PyTuple_Size(res) >= 2) {
+                    const char* name = PyUnicode_AsUTF8(PyTuple_GetItem(res, 1));
+                    const std::string lname = name ? name : "";
+                    Py_DECREF(res);
+                    if (d.jump_target_.empty() && !d.replaying_) {
+                        // Fresh jump: restart the script and fast-forward to
+                        // the named label (reuses the replay machinery).
+                        if (g_host) g_host->jump(lname);
+                        return;  // jump() ran the fast-forward synchronously; step_generator is done
+                    }
+                    // Replaying / fast-forwarding (a jump in progress, or a
+                    // replay): redirect to the new target and keep stepping so
+                    // the jump loop does not stall on it.
+                    d.jump_target_ = lname;
+                    continue;
+                }
+                // ---- Phase B2: call / return subroutines ------------------
+                if (k == "call" && PyTuple_Size(res) >= 2) {
+                    const char* name = PyUnicode_AsUTF8(PyTuple_GetItem(res, 1));
+                    const std::string lname = name ? name : "";
+                    Py_DECREF(res);
+                    // LIVE call: push a resume frame, then restart + fast-
+                    // forward to the label (reuses jump()). While a jump/return
+                    // replay is in progress (jump_target_ set or replaying_) we
+                    // are merely fast-forwarding, so skip without pushing or
+                    // restarting — the stack is reconstructed by the replay.
+                    if (d.jump_target_.empty() && !d.replaying_) {
+                        CallFrame f;
+                        f.resume_step    = d.step_index_ + 1;  // interaction after this call
+                        f.resume_choices = d.choice_path_;
+                        d.call_stack_.push_back(f);
+                        // Keep the frame across jump()'s internal restart+reload
+                        // (reset_script_state() would otherwise clear it).
+                        d.preserve_call_stack_ = true;
+                        if (g_host) g_host->jump(lname);
+                        d.preserve_call_stack_ = false;
+                        return;  // jump() ran the fast-forward synchronously; step_generator is done
+                    }
+                    // Replaying / fast-forwarding to a label: a call is a
+                    // transparent marker. Keep stepping so the jump loop does
+                    // not stall on it.
+                    continue;
+                }
+                if (k == "return" && PyTuple_Size(res) >= 1) {
+                    Py_DECREF(res);
+                    // LIVE return: pop the frame and resume just after the call
+                    // site by restarting + replaying to resume_step (the stack
+                    // is preserved across that internal restart). During a
+                    // jump/return replay we skip the pop — the replay rebuilds
+                    // the call stack deterministically on its own.
+                    if (g_host && d.jump_target_.empty() && !d.replaying_ && !d.call_stack_.empty()) {
+                        CallFrame f = d.call_stack_.back();
+                        d.call_stack_.pop_back();
+                        d.preserve_call_stack_ = true;
+                        const bool ok = d.from_package_
+                            ? g_host->load_from_package(d.pkg_path_, d.pkg_module_)
+                            : (!d.script_path.empty() && g_host->load_file(d.script_path));
+                        d.preserve_call_stack_ = false;
+                        if (ok && !d.finished) {
+                            d.replaying_ = true;
+                            int menu_i = 0, guard = 0;
+                            const int guard_max = f.resume_step
+                                + static_cast<int>(f.resume_choices.size()) + 32;
+                            while (d.step_index_ < f.resume_step && !d.finished) {
+                                if (d.menu_flag) {
+                                    const int c = (menu_i < static_cast<int>(f.resume_choices.size()))
+                                        ? f.resume_choices[menu_i++] : 0;
+                                    d.choice_path_.push_back(c);
+                                    g_host->advance(c);
+                                } else {
+                                    g_host->advance(-1);
+                                }
+                                if (++guard > guard_max) {
+                                    spdlog::error("[Script] ret() guard tripped at step {}",
+                                                  d.step_index_);
+                                    break;
+                                }
+                            }
+                            d.replaying_ = false;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        // Unknown yield value: pause without a visible interaction.
+        note_interaction(d);
+        d.waiting = true;
+        Py_DECREF(res);
+        return;
+    }
+}
+
+}  // namespace
+
+// Reset all per-load script state (shared by load_file / load_from_package).
+// Keeps impl_ alive; clears the generator and flags so a fresh load starts
+// from a clean slate.
+void reset_script_state(ScriptHostImpl& d) {
+    Py_XDECREF(d.main_gen);
+    d.main_gen = nullptr;
+    d.waiting = false;
+    d.finished = false;
+    d.last_err.clear();
+    d.line.clear();
+    d.menu_flag = false;
+    d.step_index_ = 0;
+    d.choice_path_.clear();
+    d.jump_target_.clear();
+    d.replaying_ = false;
+    // Preserve the call stack across internal restarts triggered by call()/ret()
+    // (those carry the stack explicitly); a genuine fresh load clears it.
+    if (!d.preserve_call_stack_) d.call_stack_.clear();
+    d.script_path.clear();
+    d.from_package_ = false;
+    d.pkg_path_.clear();
+    d.pkg_module_.clear();
+
+    // Reset Phase 6 state.
+    d.bgm_cmd.clear();
+    d.sfx_cmd.clear();
+    d.voice_cmd.clear();
+    d.wait_timer = 0.0;
+    d.wait_flag = false;
+    d.fade_active = false;
+    d.fade_alpha = 0.0f;
+    d.fade_crossfade = false;
+    d.fade_prev_bg.clear();
+    d.fade_new_bg.clear();
+    d.shake_active = false;
+    d.shake_off_x = 0.0f;
+    d.shake_off_y = 0.0f;
+    d.text_speed = 0.0f;
+    d.vars_.clear();          // Phase G3: variables are rebuilt by replay
+    d.pending_menu_var.clear();
+    // NOTE: do NOT reset window_w / window_h here — those are pushed by the
+    // runtime every frame, and clearing them would force the next load_file
+    // to read a stale 1280x720 until the runtime gets a chance to push
+    // again. Tests that need to observe a specific size should set it
+    // BEFORE load_file (or use the C++-side public API).
+}
+
+bool ScriptHost::load_file(const std::string& path) {
+    if (!impl_ || !Py_IsInitialized()) return false;
+    auto& d = *impl_;
+    // Capture a local copy FIRST. Callers may pass impl_->script_path BY
+    // REFERENCE (replay_to / jump restart), and reset_script_state() below
+    // clears d.script_path — aliasing it would otherwise empty `path` before
+    // the file is opened. This was a latent regression that broke replay_to.
+    const std::string p = path;
+    spdlog::info("[Script] load_file '{}' (g_sg_module={})",
+                 p, static_cast<void*>(g_sg_module));
+
+    reset_script_state(d);
+    d.script_path = p;
+    d.from_package_ = false;
+
+    std::ifstream in(p, std::ios::binary);
+    if (!in) {
+        spdlog::warn("[Script] cannot open '{}'", p);
+        return false;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+
+    // Put the script's directory on sys.path so relative asset paths and
+    // sibling imports work from the script's own location.
+    const fs::path script_dir = fs::path(p).parent_path();
+    if (!script_dir.empty()) {
+        const std::string spath = ansi_to_utf8(script_dir.string());
+        PyObject* sys_path = PySys_GetObject("path");  // borrowed
+        PyObject* entry = PyUnicode_FromString(spath.c_str());
+        if (sys_path && entry) {
+            PyList_Insert(sys_path, 0, entry);
+        }
+        Py_XDECREF(entry);
+    }
+
+    // filename must be UTF-8 (Python decodes it as such on Windows).
+    const std::string py_path = ansi_to_utf8(p);
+    PyObject* code = Py_CompileString(src.c_str(), py_path.c_str(), Py_file_input);
+    if (!code) {
+        PyErr_Print();
+        d.last_err = "compile error";
+        return false;
+    }
+    PyObject* globals = PyDict_New();
+    PyObject* builtins = PyImport_ImportModule("builtins");
+    if (!globals || !builtins) {
+        Py_XDECREF(code);
+        Py_XDECREF(globals);
+        Py_XDECREF(builtins);
+        PyErr_Print();
+        return false;
+    }
+    PyDict_SetItemString(globals, "__builtins__", builtins);
+    Py_DECREF(builtins);
+
+    // Inject the sg module into the script's globals so `sg.log(...)` etc.
+    // work without an explicit `import sg`. Direct pointer injection — no
+    // dependence on the import machinery.
+    if (g_sg_module) {
+        PyDict_SetItemString(globals, "sg", g_sg_module);
+        spdlog::info("[Script] sg module injected into script globals");
+    } else {
+        spdlog::warn("[Script] g_sg_module is null; injection skipped");
+    }
+
+    PyObject* exec_result = PyEval_EvalCode(code, globals, globals);
+    Py_DECREF(code);
+    if (!exec_result) {
+        Py_DECREF(globals);
+        PyErr_Print();
+        d.last_err = "exec error";
+        return false;
+    }
+    Py_DECREF(exec_result);
+
+    PyObject* main_fn = PyDict_GetItemString(globals, "main");  // borrowed
+    if (!main_fn || !PyFunction_Check(main_fn)) {
+        Py_DECREF(globals);
+        d.last_err = "script must define a function main()";
+        spdlog::error("[Script] {}: {}", p, d.last_err);
+        return false;
+    }
+    PyObject* gen = PyObject_CallFunction(main_fn, nullptr);
+    Py_DECREF(globals);
+    if (!gen) {
+        PyErr_Print();
+        d.last_err = "main() call failed";
+        return false;
+    }
+    d.main_gen = gen;
+    spdlog::info("[Script] loaded '{}'", p);
+
+    // Run until the first interaction (or the script ends immediately).
+    tick(0.0);
+    return true;
+}
+
+bool ScriptHost::load_from_package(const std::string& pyd_path,
+                                   const std::string& module_name) {
+    if (!impl_ || !Py_IsInitialized()) return false;
+    auto& d = *impl_;
+    // Capture local copies FIRST (same aliasing hazard as load_file): callers
+    // may pass impl_->pkg_path_ / impl_->pkg_module_ by reference, and
+    // reset_script_state() below clears both members.
+    const std::string pyd_p = pyd_path;
+    const std::string mod_name = module_name;
+    spdlog::info("[Script] load_from_package '{}' module='{}'",
+                 pyd_p, mod_name);
+
+    reset_script_state(d);
+    d.from_package_ = true;
+    d.pkg_path_ = pyd_p;
+    d.pkg_module_ = mod_name;
+    d.script_path = mod_name;  // identity for reload/jump/replay dispatch
+
+    // Register the compiled container on sys.path so `import script` /
+    // `import ui.main_page` resolve to the zipimport archive. `pyd_p` is
+    // supplied as UTF-8 by the runtime (use wide_to_utf8 on CJK paths).
+    {
+        PyObject* sys_path = PySys_GetObject("path");  // borrowed
+        PyObject* entry = PyUnicode_FromString(pyd_p.c_str());
+        if (sys_path && entry) {
+            PyList_Insert(sys_path, 0, entry);
+        }
+        Py_XDECREF(entry);
+    }
+
+    // The `sg` module is already in sys.modules (registered by init()), so
+    // author scripts using `import sg` work without injection. We also inject
+    // it into the module's globals to mirror load_file() — authors may use
+    // `sg.*` without an explicit `import sg`.
+    PyObject* mod = PyImport_ImportModule(mod_name.c_str());
+    if (!mod) {
+        PyErr_Print();
+        d.last_err = "import '" + mod_name + "' failed";
+        spdlog::error("[Script] {}", d.last_err);
+        return false;
+    }
+    if (g_sg_module) {
+        PyObject* mod_globals = PyModule_GetDict(mod);  // borrowed
+        if (mod_globals) PyDict_SetItemString(mod_globals, "sg", g_sg_module);
+    }
+
+    // The story entry function `main()` lives in the imported module. Accept
+    // ANY callable: CPython bytecode modules expose `main` as a `function`,
+    // but Cython-compiled extension modules (--method cython) expose it as a
+    // `cyfunction` object that FAILS PyFunction_Check — so we must not require
+    // PyFunction_Type here.
+    PyObject* main_fn = PyObject_GetAttrString(mod, "main");  // new ref
+    Py_DECREF(mod);
+    if (!main_fn || !PyCallable_Check(main_fn)) {
+        Py_XDECREF(main_fn);
+        d.last_err = mod_name + " must define a function main()";
+        spdlog::error("[Script] {}", d.last_err);
+        return false;
+    }
+    PyObject* gen = PyObject_CallFunction(main_fn, nullptr);
+    Py_DECREF(main_fn);
+    if (!gen) {
+        PyErr_Print();
+        d.last_err = "main() call failed";
+        return false;
+    }
+    d.main_gen = gen;
+    spdlog::info("[Script] loaded package module '{}'", mod_name);
+
+    // Run until the first interaction (or the script ends immediately).
+    tick(0.0);
+    return true;
+}
+
+void ScriptHost::tick(double dt_seconds) {
+    if (!impl_ || !impl_->main_gen || impl_->finished) return;
+    auto& d = *impl_;
+
+    // If waiting on a timer-based interaction, update it.
+    if (d.waiting && d.wait_flag) {
+        d.wait_timer -= dt_seconds;
+        if (d.wait_timer <= 0.0) {
+            d.wait_timer = 0.0;
+            d.wait_flag = false;
+            d.waiting = false;
+            step_generator(d, -1);
+        }
+        return;
+    }
+
+    // Advance any active fade / transition (driven by the runtime tick every
+    // frame, independent of whether the generator is suspended at a yield).
+    if (d.fade_active) {
+        d.fade_timer -= dt_seconds;
+        const bool was_waiting = d.waiting;
+        if (d.fade_timer <= 0.0) {
+            d.fade_timer = 0.0;
+            if (d.fade_crossfade) {
+                // Commit the new background at the end of the crossfade.
+                if (!d.fade_new_bg.empty()) d.bg = d.fade_new_bg;
+                d.fade_crossfade = false;
+                d.fade_alpha = 0.0f;
+            } else if (d.fade_fade_in) {
+                d.fade_alpha = 0.0f;  // fully transparent
+            } else {
+                d.fade_alpha = 1.0f;  // fully opaque
+            }
+            d.fade_active = false;
+            if (was_waiting) {
+                d.waiting = false;
+                step_generator(d, -1);
+            }
+        } else {
+            const double t = 1.0 - d.fade_timer / d.fade_dur;
+            if (d.fade_crossfade) {
+                // Crossfade: fade_alpha stays 0; the runtime reads
+                // fade_progress() to blend old (1-t) and new (t).
+            } else if (d.fade_fade_in) {
+                d.fade_alpha = 1.0f - static_cast<float>(t);
+            } else {
+                d.fade_alpha = static_cast<float>(t);
+            }
+        }
+        return;
+    }
+
+    // If waiting on a shake, update the offset.
+    if (d.waiting && d.shake_active) {
+        d.shake_timer -= dt_seconds;
+        if (d.shake_timer <= 0.0) {
+            d.shake_timer = 0.0;
+            d.shake_active = false;
+            d.shake_off_x = 0.0f;
+            d.shake_off_y = 0.0f;
+            d.waiting = false;
+            step_generator(d, -1);
+        } else {
+            // Random-ish shake offset using sinusoidal jitter.
+            const double t = d.shake_dur - d.shake_timer;
+            const float intensity = d.shake_intensity;
+            d.shake_off_x = static_cast<float>(std::sin(t * 47.0) * intensity);
+            d.shake_off_y = static_cast<float>(std::cos(t * 53.0) * intensity);
+        }
+        return;
+    }
+
+    // Normal tick: drive the generator if not waiting.
+    if (!d.waiting) {
+        step_generator(d, -1);
+    }
+}
+
+bool ScriptHost::advance(int menu_choice) {
+    if (!impl_ || !impl_->main_gen || impl_->finished) return false;
+    if (!impl_->waiting) return false;
+    impl_->waiting = false;
+    // Clear all timer-based interaction flags so tick() doesn't
+    // double-step the generator after an external advance() call.
+    impl_->wait_flag = false;
+    impl_->fade_active = false;
+    impl_->shake_active = false;
+    step_generator(*impl_, menu_choice);
+    return true;
+}
+
+bool ScriptHost::reload() {
+    if (!impl_) return false;
+    if (impl_->from_package_)
+        return load_from_package(impl_->pkg_path_, impl_->pkg_module_);
+    if (impl_->script_path.empty()) return false;
+    return load_file(impl_->script_path);
+}
+
+bool ScriptHost::interaction_waiting() const {
+    return impl_ && impl_->waiting;
+}
+
+bool ScriptHost::finished() const {
+    return impl_ && impl_->finished;
+}
+
+std::string ScriptHost::last_error() const {
+    return impl_ ? impl_->last_err : "";
+}
+
+const std::string& ScriptHost::background() const {
+    static const std::string empty;
+    return impl_ ? impl_->bg : empty;
+}
+
+const std::string& ScriptHost::character() const {
+    static const std::string empty;
+    return impl_ ? impl_->ch : empty;
+}
+
+float ScriptHost::character_x() const { return impl_ ? impl_->ch_x : 0.06f; }
+float ScriptHost::character_h() const { return impl_ ? impl_->ch_h : 0.72f; }
+
+const std::string& ScriptHost::speaker() const {
+    static const std::string empty;
+    return impl_ ? impl_->speaker : empty;
+}
+
+const std::string& ScriptHost::line() const {
+    static const std::string empty;
+    return impl_ ? impl_->line : empty;
+}
+
+bool ScriptHost::menu_active() const { return impl_ && impl_->menu_flag; }
+
+const std::string& ScriptHost::menu_prompt() const {
+    static const std::string empty;
+    return impl_ ? impl_->prompt : empty;
+}
+
+const std::vector<std::string>& ScriptHost::menu_choices() const {
+    static const std::vector<std::string> empty;
+    return impl_ ? impl_->choices : empty;
+}
+
+int ScriptHost::menu_cursor() const { return impl_ ? impl_->cursor : 0; }
+
+void ScriptHost::set_menu_cursor(int i) {
+    if (impl_) impl_->cursor = i;
+}
+
+// ---- Phase 6: getters -----------------------------------------------------
+
+std::string ScriptHost::pop_bgm_command() {
+    if (!impl_) return {};
+    std::string cmd = impl_->bgm_cmd;
+    impl_->bgm_cmd.clear();
+    return cmd;
+}
+
+std::string ScriptHost::pop_sfx_command() {
+    if (!impl_) return {};
+    std::string cmd = impl_->sfx_cmd;
+    impl_->sfx_cmd.clear();
+    return cmd;
+}
+
+std::string ScriptHost::pop_voice_command() {
+    if (!impl_) return {};
+    std::string cmd = impl_->voice_cmd;
+    impl_->voice_cmd.clear();
+    return cmd;
+}
+
+float ScriptHost::bgm_volume() const {
+    return impl_ ? impl_->bgm_cmd_vol : 1.0f;
+}
+
+float ScriptHost::sfx_volume() const {
+    return impl_ ? impl_->sfx_cmd_vol : 1.0f;
+}
+
+float ScriptHost::master_volume() const {
+    return impl_ ? impl_->master_vol : 1.0f;
+}
+
+double ScriptHost::wait_remaining() const {
+    return impl_ ? impl_->wait_timer : 0.0;
+}
+
+bool ScriptHost::wait_active() const {
+    return impl_ && impl_->wait_flag;
+}
+
+float ScriptHost::fade_alpha() const {
+    return impl_ ? impl_->fade_alpha : 0.0f;
+}
+
+float ScriptHost::fade_r() const { return impl_ ? impl_->fade_r : 0.0f; }
+float ScriptHost::fade_g() const { return impl_ ? impl_->fade_g : 0.0f; }
+float ScriptHost::fade_b() const { return impl_ ? impl_->fade_b : 0.0f; }
+
+bool ScriptHost::fade_crossfade() const {
+    return impl_ ? impl_->fade_crossfade : false;
+}
+
+bool ScriptHost::fade_active() const {
+    return impl_ ? impl_->fade_active : false;
+}
+
+float ScriptHost::fade_progress() const {
+    if (!impl_ || !impl_->fade_active || impl_->fade_dur <= 0.0) return 0.0f;
+    const double t = 1.0 - impl_->fade_timer / impl_->fade_dur;
+    return static_cast<float>((std::max)(0.0, (std::min)(1.0, t)));
+}
+
+const std::string& ScriptHost::fade_prev_bg() const {
+    static const std::string empty;
+    return impl_ ? impl_->fade_prev_bg : empty;
+}
+
+const std::string& ScriptHost::fade_new_bg() const {
+    static const std::string empty;
+    return impl_ ? impl_->fade_new_bg : empty;
+}
+
+void ScriptHost::start_crossfade(const std::string& from, const std::string& to,
+                                 double dur) {
+    if (!impl_) return;
+    auto& d = *impl_;
+    d.fade_dur   = (std::max)(0.001, dur);
+    d.fade_timer = d.fade_dur;
+    d.fade_r = 0.0f; d.fade_g = 0.0f; d.fade_b = 0.0f;
+    d.fade_alpha = 0.0f;
+    d.fade_crossfade = true;
+    d.fade_prev_bg = from;
+    d.fade_new_bg  = to;
+    d.fade_fade_in = false;
+    d.fade_active = true;
+    // Intentionally leaves d.waiting unchanged: the runtime tick advances the
+    // crossfade timer on its own, so a script-driven yield is not required.
+}
+
+float ScriptHost::shake_offset_x() const {
+    return impl_ ? impl_->shake_off_x : 0.0f;
+}
+
+float ScriptHost::shake_offset_y() const {
+    return impl_ ? impl_->shake_off_y : 0.0f;
+}
+
+float ScriptHost::text_speed() const {
+    return impl_ ? impl_->text_speed : 0.0f;
+}
+
+// ---- Phase 7: enhanced API getters ----------------------------------------
+
+std::string ScriptHost::pop_font_command() {
+    if (!impl_) return {};
+    std::string cmd = impl_->font_cmd;
+    if (!cmd.empty()) {
+        cmd += "|" + std::to_string(static_cast<int>(impl_->font_cmd_size));
+        impl_->font_cmd.clear();
+    }
+    return cmd;
+}
+
+std::string ScriptHost::pop_window_title_command() {
+    if (!impl_) return {};
+    std::string cmd = std::move(impl_->window_title_cmd);
+    impl_->window_title_cmd.clear();
+    return cmd;
+}
+
+float ScriptHost::bg_color_r() const { return impl_ ? impl_->bg_r : 0.02f; }
+float ScriptHost::bg_color_g() const { return impl_ ? impl_->bg_g : 0.03f; }
+float ScriptHost::bg_color_b() const { return impl_ ? impl_->bg_b : 0.06f; }
+
+std::string ScriptHost::pop_screenshot_path() {
+    if (!impl_) return {};
+    std::string p = std::move(impl_->screenshot_cmd);
+    impl_->screenshot_cmd.clear();
+    return p;
+}
+
+int ScriptHost::auto_advance_ms() const {
+    return impl_ ? impl_->auto_adv_ms : 0;
+}
+
+void ScriptHost::set_window_size(int w, int h) {
+    if (!impl_) return;
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+    impl_->window_w = w;
+    impl_->window_h = h;
+}
+
+int ScriptHost::window_width()  const { return impl_ ? impl_->window_w : 1280; }
+int ScriptHost::window_height() const { return impl_ ? impl_->window_h : 720; }
+
+bool ScriptHost::char_pos_active() const {
+    return impl_ ? impl_->char_override : false;
+}
+
+float ScriptHost::char_pos_x() const {
+    return impl_ ? impl_->char_ox : 0.0f;
+}
+
+float ScriptHost::char_pos_y() const {
+    return impl_ ? impl_->char_oy : 0.0f;
+}
+
+float ScriptHost::char_pos_h() const {
+    return impl_ ? impl_->char_oh : 0.72f;
+}
+
+// ---- Phase 10: save / load (replay-based) ----------------------------------
+
+int ScriptHost::step_index() const {
+    return impl_ ? impl_->step_index_ : 0;
+}
+
+const std::vector<int>& ScriptHost::choice_path() const {
+    static const std::vector<int> empty;
+    return impl_ ? impl_->choice_path_ : empty;
+}
+
+void ScriptHost::record_choice(int c) {
+    if (impl_) impl_->choice_path_.push_back(c);
+}
+
+const std::string& ScriptHost::script_path() const {
+    static const std::string empty;
+    return impl_ ? impl_->script_path : empty;
+}
+
+bool ScriptHost::is_read(int step) const {
+    return impl_ && impl_->read_steps_.count(step) > 0;
+}
+
+size_t ScriptHost::read_count() const {
+    return impl_ ? impl_->read_steps_.size() : 0;
+}
+
+std::vector<int> ScriptHost::read_steps() const {
+    std::vector<int> out;
+    if (!impl_) return out;
+    out.reserve(impl_->read_steps_.size());
+    for (int s : impl_->read_steps_) out.push_back(s);  // std::set iterates sorted
+    return out;
+}
+
+void ScriptHost::set_read_steps(const std::vector<int>& steps) {
+    if (!impl_) return;
+    impl_->read_steps_.clear();
+    for (int s : steps) {
+        if (s > 0) impl_->read_steps_.insert(s);
+    }
+}
+
+// ---- Phase G3: script variables -------------------------------------------
+long ScriptHost::get_var(const std::string& name) const {
+    if (!impl_) return 0;
+    auto it = impl_->vars_.find(name);
+    return it != impl_->vars_.end() ? it->second : 0;
+}
+
+void ScriptHost::set_var(const std::string& name, long value) {
+    if (impl_) impl_->vars_[name] = value;
+}
+
+std::vector<std::pair<std::string, long>> ScriptHost::vars() const {
+    std::vector<std::pair<std::string, long>> out;
+    if (!impl_) return out;
+    out.reserve(impl_->vars_.size());
+    for (const auto& kv : impl_->vars_) out.push_back(kv);  // sorted by name
+    return out;
+}
+
+void ScriptHost::set_master_volume(float v) {
+    if (!impl_) return;
+    impl_->master_vol = (std::max)(0.0f, (std::min)(1.0f, v));
+}
+
+bool ScriptHost::replay_to(int target_step, const std::vector<int>& choices) {
+    if (!impl_) return false;
+    // Restart the script from the top. load_file()/load_from_package() reset
+    // the generator, step_index_ (0 → driven to 1 by its internal tick) and
+    // choice_path_.
+    if (impl_->from_package_) {
+        if (!load_from_package(impl_->pkg_path_, impl_->pkg_module_)) return false;
+    } else {
+        if (impl_->script_path.empty() || !load_file(impl_->script_path)) return false;
+    }
+    if (impl_->finished) return false;  // script ended immediately
+    impl_->replaying_ = true;  // jumps redirect (no restart) during replay
+
+    int menu_i = 0;
+    int guard = 0;
+    const int guard_max = target_step + static_cast<int>(choices.size()) + 32;
+    while (impl_->step_index_ < target_step && !impl_->finished) {
+        if (impl_->menu_flag) {
+            const int c = (menu_i < static_cast<int>(choices.size()))
+                              ? choices[menu_i++]
+                              : 0;
+            impl_->choice_path_.push_back(c);
+            advance(c);
+        } else {
+            advance(-1);  // fast-forward non-menu interactions instantly
+        }
+        if (++guard > guard_max) {
+            spdlog::error("[Script] replay_to guard tripped at step {}",
+                          impl_->step_index_);
+            break;
+        }
+    }
+    impl_->replaying_ = false;
+    return !impl_->finished;
+}
+
+bool ScriptHost::jump(const std::string& label) {
+    if (!impl_) return false;
+    // Restart the script and fast-forward to the named label. Because the
+    // generator is deterministic, replaying from the top re-registers every
+    // label at the same step, so we simply run forward until we hit `label`.
+    // NOTE: load_file()/load_from_package() clear jump_target_, so set the
+    // target AFTER restart.
+    if (impl_->from_package_) {
+        if (!load_from_package(impl_->pkg_path_, impl_->pkg_module_)) return false;
+    } else {
+        if (impl_->script_path.empty() || !load_file(impl_->script_path)) return false;
+    }
+    impl_->jump_target_ = label;
+    impl_->replaying_ = true;  // fast-forward as a replay so call/jump/end are transparent
+    int guard = 0;
+    const int guard_max = 1 << 20;
+    while (!impl_->jump_target_.empty() && !impl_->finished) {
+        if (impl_->menu_flag) {
+            advance(0);  // auto-pick the first option while fast-forwarding
+        } else {
+            advance(-1);
+        }
+        if (++guard > guard_max) {
+            spdlog::error("[Script] jump('{}') guard tripped", label);
+            break;
+        }
+    }
+    // If the fast-forward ran to the end of the script without ever landing
+    // on `label`, jump_target_ is still set: the label does not exist (typo),
+    // or it is only reachable via a non-first menu choice (the fast-forward
+    // auto-picks option 0 at every menu). Surface the miss loudly — a silent
+    // failure used to look exactly like "the story just ended".
+    const bool reached = impl_->jump_target_.empty();
+    impl_->replaying_ = false;
+    impl_->jump_target_.clear();
+    if (!reached) {
+        spdlog::warn("[Script] jump('{}') ran to end of script without reaching the label "
+                     "(typo, or only reachable via a non-first menu choice)",
+                     label);
+    }
+    return !impl_->finished;
+}
+
+const std::vector<CallFrame>& ScriptHost::call_stack() const {
+    static const std::vector<CallFrame> empty;
+    return impl_ ? impl_->call_stack_ : empty;
+}
+
+void ScriptHost::set_call_stack(const std::vector<CallFrame>& frames) {
+    if (impl_) impl_->call_stack_ = frames;
+}
+
+}  // namespace sunset

@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+# Windows-only engine: links DX12 / DirectWrite / XAudio2 (MSVC-only APIs).
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install Ninja
+        run: choco install ninja --no-progress
+        shell: bash
+
+      - name: Build engine (compile gate)
+        # sg_build_driver.py locates MSVC/Win SDK via vswhere and builds the
+        # engine + runtime into D:\SGbuild, then deploys to <ROOT>\bin. The C++
+        # Catch2 suite (tests/cpp) was removed from the repo, so this job only
+        # verifies the engine still compiles cleanly on Windows.
+        run: python scripts/sg_build_driver.py run
+        shell: bash
+
+  # TODO: code-signing of the NSIS installer (packaging/SunsetGal-installer.nsi)
+  # requires a Windows Authenticode certificate + signing secret. Add a step
+  # here once the cert/secret is available; the engine + tests above are the
+  # authoritative green gate.

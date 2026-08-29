@@ -1,0 +1,12 @@
+{
+  "title": "My Visual Novel",
+  "title_color": "1.0,0.86,0.55",
+  "background": "assets/bg/BG.jpg",
+  "bg_color": "0.02,0.03,0.06",
+  "grayscale": 0,
+  "buttons": [
+    { "label": "开始游戏", "action": "start",    "align": "center" },
+    { "label": "设置",     "action": "settings", "align": "center" },
+    { "label": "退出",     "action": "quit",     "align": "center" }
+  ]
+}

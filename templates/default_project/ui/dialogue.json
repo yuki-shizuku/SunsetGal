@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "name": "default_dialogue",
+  "box": {
+    "anchor": "bottom",
+    "width_pct": 0.86,
+    "height_pct": 0.28,
+    "padding": 24,
+    "background": "ui/dialogue_box.png",
+    "nine_slice": { "left": 24, "top": 24, "right": 24, "bottom": 24 },
+    "opacity": 0.92
+  },
+  "text": {
+    "font": "fonts/default.ttf",
+    "size": 22,
+    "color": "#FFFFFFFF",
+    "line_spacing": 1.35
+  },
+  "name_tag": {
+    "font": "fonts/default.ttf",
+    "size": 20,
+    "color": "#FFFFD8A8",
+    "offset_x": 16,
+    "offset_y": -8
+  }
+}

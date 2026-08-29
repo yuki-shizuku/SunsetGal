@@ -1,0 +1,46 @@
+{
+  "name": "my_novel",
+  "version": "0.1.0",
+  "engine": "0.2.0",
+  "entry": "script/main.py",
+  "font": "NaiLaoTi.ttf",
+  "font_size": 26,
+  "text_speed": 0,
+  "auto_advance": 0,
+  "slot_bg_color": "#FFFFFF",
+  "slot_bg_image": "",
+  "window": {
+    "title": "My Visual Novel",
+    "width": 1280,
+    "height": 720,
+    "vsync": true,
+    "bg_color": "#05070F"
+  },
+  "keys": {
+    "advance": ["Enter", "Space"],
+    "advance_click": true,
+    "cancel": "Esc",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "page_prev": "PageUp",
+    "page_next": "PageDown",
+    "quick_save": "F5",
+    "quick_load": ""
+  },
+  "ui": {
+    "dialogue": "ui/dialogue.json"
+  },
+  "ui_strings": {
+    "pause.hint": ""
+  },
+  "assets": [
+    "assets/bg/",
+    "assets/character/",
+    "assets/ui/",
+    "assets/audio/bgm/",
+    "assets/audio/voice/",
+    "assets/audio/se/"
+  ]
+}

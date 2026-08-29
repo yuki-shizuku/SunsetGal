@@ -1,0 +1,9 @@
+{
+  "name": "sunset-gal",
+  "version-string": "0.1.0",
+  "description": "Windows-native 2D Visual Novel engine",
+  "dependencies": [
+    "fmt",
+    "spdlog"
+  ]
+}
