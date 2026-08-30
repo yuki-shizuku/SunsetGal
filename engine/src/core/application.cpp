@@ -5,6 +5,7 @@
 #include "sunset/font/font_renderer.h"
 #include "sunset/script/script_host.h"
 #include "sunset/resource/vpk.h"
+#include "sunset/sunset.h"
 
 #include <spdlog/spdlog.h>
 
@@ -42,7 +43,8 @@ bool Application::init(const ApplicationConfig& cfg) {
     impl_ = std::make_unique<Impl>();
     impl_->cfg = cfg;
 
-    spdlog::info("SunsetGal {} initializing", "0.1.0");
+    spdlog::info("SunsetGal {}.{}.{} initializing", engine_version().major,
+               engine_version().minor, engine_version().patch);
     spdlog::info("  title    : {}", narrow(cfg.title));
     spdlog::info("  size     : {}x{}", cfg.width, cfg.height);
     spdlog::info("  vsync    : {}", cfg.vsync);

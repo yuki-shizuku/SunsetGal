@@ -14,7 +14,7 @@
 | `python scripts/sg_build_driver.py run clean` | Configures + builds into the ASCII dir `D:\SGbuild`, then deploys `run.exe` + `python310.dll` + `sunset-gal.exe` to `bin/`. First time FetchContent pulls fmt + spdlog (~minutes); incremental builds are seconds. |
 | `cmake --build` (incremental) | Reuses the previously-configured toolchain (MSVC + Ninja) in seconds. |
 | `bin\run.exe` (≈520 KB) | Launches a real Win32 window (1280×720 default) with a 60 Hz script tick loop and the 5-button main page. |
-| `bin\sunset-gal.exe version` | Prints `sunset-gal CLI 0.1.0  (engine 0.2.0)`. |
+| `bin\sunset-gal.exe version` | Prints `sunset-gal CLI 0.2.0  (engine 0.2.0)`. |
 | `bin\sunset-gal.exe help` | Prints command usage. |
 | `bin\sunset-gal.exe package ..\SunsetGal-code_example` | Compiles author `.py` → `game.pyd` (or `game/` with `--method cython`) and packs `assets/` → `assets.rpa` (SGRP). Legacy `build` now forwards here with a deprecation warning. |
 | `bin\sunset-gal.exe info ..\SunsetGal-code_example` | Prints the project manifest fields, resource-archive detection (rpa / vpk / loose), script container (`game.pyd` / `game/` / plaintext) and save-slot counts. |
@@ -157,7 +157,7 @@ python scripts/sg_build_driver.py tests          # build + run the Catch2 suite 
 
 ```powershell
 .\bin\sunset-gal.exe version
-# sunset-gal CLI 0.1.0  (engine 0.2.0)
+# sunset-gal CLI 0.2.0  (engine 0.2.0)
 
 .\bin\sunset-gal.exe help
 # SunsetGal CLI (sunset-gal) — 2D Visual Novel engine toolchain

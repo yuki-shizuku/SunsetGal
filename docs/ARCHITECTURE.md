@@ -84,7 +84,7 @@
   - 1024×1024 atlases grow on demand; lazy glyph cache; eager pre-rasterization before upload.
 - ✅ `core::Window` — per-monitor DPI awareness (V2) + keyboard event queue (`key_pressed`).
 - ✅ `Application` — main loop drives `renderer.resize()`, binds FontRenderer, embeds Python.
-- ✅ CLI version set to 0.1.0 (engine stays 0.2.0); `sunset-gal run` launches `run.exe`; `-v` short option.
+- ✅ CLI version set to 0.2.0 (engine 0.2.0); `sunset-gal run` launches `run.exe`; `-v` short option.
 - ✅ `SunsetGal-code_example/` — end-to-end demo project, **kept outside this repo** (sibling `../SunsetGal-code_example`): sg_project.json + script + ui + assets, self-contained runtime (SunsetGal.exe + python310.dll + run.py), README bilingual.
 - ✅ Build: zero errors, zero warnings (MSVC 14.51.36231 / Ninja).
 
