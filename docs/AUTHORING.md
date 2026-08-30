@@ -145,9 +145,16 @@ def main():
 | 指令 | 签名 | 说明 |
 | --- | --- | --- |
 | `background` | `background(path)` | 设置背景图（立即） |
-| `show` | `show(path, *, x=0.06, h=0.72)` | 显示立绘（立即） |
-| `hide` | `hide()` | 隐藏立绘（立即） |
-| `set_character_pos` | `set_character_pos(x, y, h=0.72)` | 覆盖立绘位置（立即） |
+| `show` | `show(path, *, x=0.06, h=0.72, scale=1.0, z=0)` | 显示立绘（立即）；等价于写入名为 `"main"` 的槽（见 §3.1） |
+| `hide` | `hide(name='main')` | 隐藏立绘（立即）；默认隐藏 `"main"` 槽，可指定任意命名槽 |
+| `set_character_pos` | `set_character_pos(x, y, h=0.72)` | 覆盖 `"main"` 槽立绘位置（立即） |
+| `char` | `char(name, path=None, *, x=0.06, y=0.0, h=0.72, scale=1.0, z=0)` | **Phase 6** 新建/更新一个命名角色槽：`name` 为槽名；`path` 为立绘（省略则只移动已有槽）；`x`/`y`/`h` 为归一化位置；`scale` 额外缩放；`z` 为图层深度（数值小=后排，大=前排） |
+| `move_character` | `move_character(name, *, x=None, y=None, h=None, scale=None, z=None)` | **Phase 6** 仅更新某槽的部分字段（未给的保持原值） |
+| `set_expression` | `set_expression(name, path)` | **Phase 6** 切换某槽立绘为 `path`（换表情/换姿） |
+| `set_tint` | `set_tint(name, *, r=1.0, g=1.0, b=1.0, a=1.0)` | **Phase 6** 给某槽叠加着色（0..1 RGBA 乘法） |
+| `anim` | `anim(name, frames, *, fps=8, loop=True)` | **Phase 6** 让某槽逐帧播放 `frames`（图片路径列表），`fps` 帧率，`loop` 是否循环；在引擎 `tick` 内推进，暂停自动冻结 |
+| `stop_anim` | `stop_anim(name)` | **Phase 6** 停止某槽的逐帧动画（停在最后一帧） |
+| `clear_characters` | `clear_characters()` | **Phase 6** 清空所有角色槽 |
 | `say` | `say(who, text)` → *yield* | 一行对话 |
 | `menu` | `menu(prompt, choices, *, var=None)` → *yield* | 选项菜单，返回选中下标。`var=` 关键字参数：把玩家选择的下标自动记入变量表（在重放/读档后也会重建），常用于条件分支 |
 | `choice` | `choice(prompt, choices, *, var=None)` → *yield* | `menu` 的别名，语义等价 |
@@ -158,6 +165,13 @@ def main():
 | `end` | `end()` → *yield* | 结束剧本 |
 | `play_bgm` | `play_bgm(path, *, volume=1.0, loop=True)` | 播放 BGM（立即）。`path` 可为 WAV/MP3/FLAC（原生解码）；OGG 需 Windows「Web Media Extensions」功能（压缩格式经 Media Foundation 解码为 PCM） |
 | `stop_bgm` | `stop_bgm()` | 停止 BGM（立即） |
+| `bgm_fade` | `bgm_fade(*, secs=1.0)` | 在 `secs` 秒内把当前 BGM 平滑淡出到静音，然后停止并释放句柄（立即触发，淡出过程不阻塞剧本）。详见 §11.5.1 |
+| `bgm_fade_out` | `bgm_fade_out(*, secs=1.0)` | `bgm_fade()` 的别名（淡出并停止） |
+| `bgm_crossfade` | `bgm_crossfade(path, *, secs=1.0, volume=1.0)` | **BGM 交叉淡入淡出**：旧 BGM 淡出的同时新 `path` 淡入（smoothstep 过渡，无硬切）；当前无 BGM 时退化为立即播放。详见 §11.5.1 |
+| `apply_template` | `apply_template(path, *, fmt='auto')` | **场景模板**：一键套用多音乐 / 多场景 / 多人物快照——设置背景 + 显示多个立绘 + 交叉淡入其首支 BGM。支持 json/txt/cfg/binary/encrypted 五种格式（详见 §11.6） |
+| `template_music` | `template_music(*, index=0)` | 在已套用模板的多曲列表中，交叉淡入 `music[index]`（默认第 0 首） |
+| `template_next_music` | `template_next_music()` | 在已套用模板的多曲列表中循环切换到下一首并交叉淡入 |
+| `save_template` | `save_template(path, *, fmt='json', name=None)` | **存档模板**：把当前场景（背景 + 立绘 + 正在播放的 BGM 列表）序列化为模板文件。格式 json/txt/cfg/binary/encrypted |
 | `play_sfx` | `play_sfx(path, *, volume=1.0)` | 播放音效（立即）。`path` 同上支持压缩格式 |
 | `set_volume` | `set_volume(vol)` | 主音量 0..1（立即） |
 | `stop_audio` | `stop_audio()` | 停止所有音频（立即） |
@@ -190,6 +204,65 @@ def main():
 > for IDE hints.
 >
 > 打包分发模式（运行时）：作者 `.py` 会被编译进 `game.pyd`（默认，zipimport 字节码容器）或 `game/`（可选 `--method cython`，真实 Cython `.pyd`），`sg` 同样由引擎自动注入模块命名空间，**无需**显式 `import sg`；明文 `.py` 仅作为 `--loose` 开发回退。详见 `docs/TECH_STACK.md`。
+
+### 3.1 多角色分层场景（Phase 6）/ Multi-character layered scenes
+
+引擎把"立绘"抽象为一组**命名角色槽（character slots）**。每个槽有：
+
+- 一个名字（`"main"` / `"mei"` / `"lin"` …）
+- 一张立绘 `path`、归一化位置 `x` / `y` / `h`、额外 `scale`、图层深度 `z`
+- 可叠加的 `tint`（RGBA 乘法着色）
+- 可播放的逐帧 `anim`（帧图列表 + 帧率 + 是否循环）
+
+渲染时，引擎取**所有可见且有图的槽**，按 `z` **从小到大**排序（后排先画、前排后画），逐槽绘制并叠加各自的 `tint`。因此你可以让两个角色同屏、让某角色站前排，或让一个人换表情 / 挥手，而无需反复 `show`。
+
+```python
+def main():
+    sg.background("assets/bg/BG.jpg")
+
+    # 角色 A：梅（左，后排 z=0）
+    sg.char("mei", "assets/character/char_a.png", x=0.26, h=0.9, z=0)
+    yield sg.say("梅", "你来了。")
+
+    # 角色 B：言（右，前排 z=1）—— 同屏分层
+    sg.char("lin", "assets/character/char_b.png", x=0.60, h=0.9, z=1)
+    yield sg.say("言", "我占好位置了。")
+
+    # 换表情：梅换笑容立绘
+    sg.set_expression("mei", "assets/character/char_a2.png")
+    yield sg.say("梅", "（笑）")
+
+    # 逐帧动画：言挥手（两张帧图循环）
+    sg.anim("lin", ["assets/character/char_b1.png", "assets/character/char_b2.png"],
+            fps=4, loop=True)
+    yield sg.wait(2.0)        # 让挥手动画播放
+    sg.stop_anim("lin")
+
+    # 着色：给言加暖色调
+    sg.set_tint("lin", r=1.0, g=0.85, b=0.8)
+    yield sg.say("言", "（被晚霞染暖了些）")
+
+    sg.hide("lin")            # 只隐藏言，梅仍在
+    yield sg.say("梅", "……安静也挺好。")
+
+    sg.clear_characters()     # 清空全部角色
+    sg.end()
+```
+
+要点 / Notes：
+
+- `sg.show(path, ...)` 是写入名为 `"main"` 的槽的**快捷方式**——旧脚本 `sg.show` / `sg.hide` 无需改动，`hide()` 现在隐藏的也是 `"main"` 槽。
+- 槽状态都是引擎普通状态，存档 / 读档 / 重放会**确定性重建**每一帧的立绘、位置、着色与动画进度。
+- 逐帧动画在引擎 `tick(dt)` 内按 `anim_fps` 推进，所以**暂停时自动冻结**（暂停不调用 `tick`）；恢复后从冻结帧继续。
+- 动画只在 `frames` 长度 ≥ 2 且 `fps > 0` 时推进；`loop=True` 循环，`loop=False` 播到最后一帧停住。
+
+> The engine models sprites as **named character slots**. Each slot has a name,
+> a `path`, normalized `x/y/h`, an extra `scale`, a depth `z`, an optional `tint`,
+> and an optional frame `anim`. At draw time the engine takes every visible
+> non-empty slot, sorts by `z` ascending (back-to-front), and draws each with its
+> own tint. `sg.show` is just a shortcut that writes slot `"main"`. Slot state is
+> plain engine state, so save/load and replay rebuild it deterministically; frame
+> animation advances inside `tick(dt)` and freezes on pause.
 
 ---
 
@@ -270,6 +343,7 @@ bin/run.exe <project_dir> --loose --pause --shot out.png --frames 8
 | `width` / `height` | 1280 / 720 | 逻辑窗口尺寸（per-monitor DPI 感知，跨显示器保持） |
 | `vsync` | true | 垂直同步；CLI `--novsync` 覆盖 |
 | `bg_color` | 引擎默认 | 清屏背景色（hex `#RRGGBB`） |
+| `fullscreen` | false | 启动时是否直接以**无边框全屏**打开（覆盖整个主显示器，原生分辨率）；玩家仍可随时按 F11 或打开设置面板里的「全屏」开关切回窗口。CLI `--fullscreen` / `--windowed` 覆盖此值。**优先级：CLI 旗标 > `window.fullscreen` > 玩家上次选择（持久化）> 默认窗口**。作者显式设置此键时总是覆盖玩家记忆值 |
 
 ### keys —— 键位绑定表（KeyBindings）
 
@@ -314,12 +388,14 @@ bin/run.exe <project_dir> --loose --pause --shot out.png --frames 8
 | `skip` | `Tab` | 切换快进模式——只跳过已读行，遇未读行/菜单/流结束自动关闭 |
 | `skip_hold` | `Ctrl` | 按住临时快进（用 `GetAsyncKeyState` 轮询，每帧检测） |
 | `history` | `H` | 打开历史台词面板（↑↓ 翻看，Enter 跳回，Esc 返回） |
+| `fullscreen` | `F11` | 玩家随时切换**无边框全屏 / 窗口**；设为 `""` 即**禁用**该切换——同时隐藏设置面板里的「全屏」开关行（作者仍可借 `window.fullscreen` 强制初始全屏） |
 
 ```json
 "keys": {
   "skip":      "Tab",          // 切换（数组 = 多键，"空"=解绑）
   "skip_hold": "Shift",        // 按住（可改为 Shift/Alt/单字母）
-  "history":   "H"             // 历史面板入口
+  "history":   "H",            // 历史面板入口
+  "fullscreen": "F11"          // 全屏切换；"fullscreen": "" 彻底禁用玩家切换
 }
 ```
 
@@ -332,12 +408,13 @@ bin/run.exe <project_dir> --loose --pause --shot out.png --frames 8
 > `skip_hold`/`history` 三个键，本节集中说明。
 
 > Top-level `sg_project.json` keys give every project its own window and
-> input behavior: `window` (title / size / vsync / bg_color), `keys` (a
-> `KeyBindings` table — see *keys — player freedom* below for `skip` /
-> `skip_hold` / `history`), `auto_advance` (seconds per line, 0 = off),
-> and `font_size`. Precedence is
+> input behavior: `window` (title / size / vsync / bg_color / `fullscreen`),
+> `keys` (a `KeyBindings` table — see *keys — player freedom* below for
+> `skip` / `skip_hold` / `history` / `fullscreen`), `auto_advance` (seconds
+> per line, 0 = off), and `font_size`. Precedence is
 > CLI flag > config > code default, so `run.exe my_novel --width 1920 --height 1080`
-> overrides the manifest without editing it.
+> overrides the manifest without editing it. The player's F11 fullscreen
+> toggle can be disabled by setting `"keys": { "fullscreen": "" }`.
 
 ---
 
@@ -503,6 +580,54 @@ toast 提示，告知结果（"快速存档" / "快速读档" / "无存档"）�
 都会替换）。如果需要 BGM + 语音 + 旁白三轨并行的更复杂调度，请在脚本里用 `play_bgm`
 + `voice` + `play_sfx` 三路分别管。
 
+### 11.5.1 音画同步淡入淡出（P2 音频半边）/ Audio fade & BGM cross
+
+BGM 的最终音量由运行时的**单一调制源**统一计算，叠加在命令音量
+（`play_bgm` 的 `volume` × 主音量）之上。这样四类效果互不打架，也不会被某次
+`play_bgm` 直接覆盖：
+
+```
+最终 BGM 音量 = 命令音量 × duck × transition × crossfade × fade_out
+```
+
+`crossfade` 是双轨因子：旧 BGM 用 `(1 - s)`、新 BGM 用 `s`（s 为 smoothstep
+进度 0→1）。其余三个因子同时作用于两轨。
+
+| 因子 | 触发条件 | 行为 |
+| --- | --- | --- |
+| `duck`（自动闪避） | `voice(...)` 播放时 | BGM 在约 50 ms 内指数平滑地压到 **0.35×**；语音播完后自动恢复到满音量。作者无需任何调用 |
+| `transition`（转场同步） | `fade_out` / `fade_in`（向黑场淡入淡出）进行中 | BGM 跟随画面：淡出到黑时同步沉到静音，从黑淡入时同步升回。背景 **crossfade** 转场不压 BGM（它不携带黑场帧，压低会听起来像"切歌"） |
+| `crossfade`（`sg.bgm_crossfade`） | `sg.bgm_crossfade(path, secs=1.0, volume=1.0)` | 旧 BGM 淡出的同时新 `path` 从静音淡入，用 smoothstep 过渡**无硬切**；过渡结束自动 `stop` + 释放旧句柄并把新曲提升为主 BGM。当前无 BGM 时退化为立即播放 |
+| `fade_out`（`sg.bgm_fade`） | `sg.bgm_fade(secs=1.0)` | 在 `secs` 秒内用 smoothstep 把 BGM 平滑淡出到静音，**结束即自动 `stop` + 释放句柄**。`sg.bgm_crossfade` 会顶掉进行中的 `fade_out` |
+
+**用法示例**
+
+```python
+# 一句角色语音响起时，BGM 自动压低；语音结束自动恢复（无需手写）
+yield sg.voice("assets/voice/scene01_line03.ogg")
+
+# 切场景：画面淡出到黑的同时，BGM 同步沉下去
+yield sg.fade_out(duration=0.6)
+yield sg.background("assets/bg/night.png")
+yield sg.fade_in(duration=0.6)   # BGM 随画面一起回来
+
+# 进标题画面：把 BGM 淡出并停掉
+sg.bgm_fade(secs=1.2)            # 立即触发，不阻塞；淡出完成后自动停止
+yield sg.wait(1.2)               # 若需等它结束再继续，可显式 yield 等待
+
+# 在两段 BGM 之间做交叉淡入淡出（无硬切、无黑场）
+sg.bgm_crossfade("assets/bgm/battle.ogg", secs=2.0, volume=0.8)
+# 旧 BGM 在 2 秒内沉到静音，battle.ogg 同时升到 0.8×，过渡结束旧曲自动停掉
+```
+
+**要点**
+
+- `sg.bgm_crossfade()` 是**立即触发、不暂停**的：过渡在后台逐帧推进，剧本继续往下跑。要等它结束，自己 `yield sg.wait(secs)`。
+- 交叉淡入淡出进行中若又 `play_bgm(...)` / `stop_bgm()`，会清掉进行中的交叉并把旧 + 新两轨都停掉，从干净状态重新起播。
+- `sg.bgm_fade()` 与 `sg.bgm_crossfade()` 互斥：后者会顶掉前者；前者只作用于当前主 BGM，不影响正在进行的 crossfade 新曲。
+- 闪避（duck）、转场同步、crossfade、fade_out 都只用指数平滑 / smoothstep 驱动 `SetVolume`，每帧仅在数值真正变化时才写声卡，无额外开销。
+- 无音频环境（`--no-audio`）下全部跳过，命令队列照常清空，不影响无头验证。
+
 ### 11.6 CLI 静态检查器 / `sunset-gal check`
 
 ```bash
@@ -522,5 +647,182 @@ sunset-gal check my_novel/
 退出码：`0` = 通过；`1` = 至少一项失败。脚本实现见 `scripts/check_project.py`，复用
 已打包的 `runtime/python/` 解释器，不依赖开发机 Python。
 
-> 这一节是 2026-08-29 阶段的快照。前面 §1–§10 的 API 描述在历史版本里仍然有效——
+### 11.6 场景模板（多音乐 / 多场景 / 多人物）/ Scene templates
+
+一个**场景模板**是一份小型「场景快照」：背景图 + 多个立绘槽（多人物）+ 一组 BGM 曲目
+（多音乐，单总线交叉淡入）。它让作者用一行调用就能把整个舞台摆好，或把当前舞台存成模板
+文件反复调用——非常适合「多音乐、多场景、多人物」的叙事。
+
+引擎是「当前场景」的**唯一真相源**（`Impl::bg` / `Impl::chars_` / 当前 BGM），因此
+`save_template()` 只是把这份状态序列化出来，无需运行时参与；`apply_template()` 也只改写
+这套状态，由运行时每帧照常消费。
+
+#### 11.6.1 模板数据结构
+
+```text
+name        : 模板名（save_template 时若未指定取当前模板名，否则 "snapshot"）
+background  : 背景图路径
+characters  : [ { name, path, x, y, scale } ]   # 多人物：不同 name 的立绘槽同时显示
+music       : [ { path, volume } ]              # 多音乐：单总线，用交叉淡入在曲目间切换
+```
+
+- `characters` 的 `name` 是**槽位名**（如 `alice` / `bob`），不同名字的槽位在 `apply_template`
+  后**同时渲染**，实现多人物同屏；`path` 是该槽位的立绘图，`x/y/scale` 决定位置与大小。
+- `music` 是一组曲目。`apply_template` 时交叉淡入第 0 首；之后用 `template_music(index)`
+  或 `template_next_music()` 在曲目间循环交叉切换。
+
+#### 11.6.2 五种格式（直接调用）
+
+`apply_template(path, fmt='auto')` 的 `fmt` 可显式指定，省略时按**扩展名 + 魔数 + 内容**自动嗅探：
+
+| 格式 | 扩展名 | 说明 |
+| --- | --- | --- |
+| JSON | `.json` | 标准 JSON（`{name, background, characters[], music[]}`） |
+| 纯文本 | `.txt` | `KEY: value` 行式：`NAME` / `BG` / `CHAR: <name> <path> <x> <y> <scale>` / `MUSIC: <path> <volume>` |
+| 非常规 | `.cfg` | `ident(args)` 方言：`[SGTEMPLATE]` 段 + `name(...)` / `bg(...)` / `char(name,path,x,y,scale)` / `music(path,volume)` |
+| 二进制 | `.bin` | `SGBI` 小端结构化块（name/bg 长度前缀 + 字段定长） |
+| 加密 | `.xor` / `.sgtp` | `SGTP` 信封：头部 `magic+version+crc32`，载荷为 XOR 加密的二进制块（与 `vpk` 同源混淆方案） |
+
+> 加密与二进制：`.bin` 是明文二进制；`.xor` 是「二进制块」再套一层 **XOR（密钥随字节位置 =
+> `(0x5A + pos*31 + 7) & 0xFF`）+ CRC32** 信封，解密后经 CRC 校验。两种格式内部字节完全一致，
+> 因此 `.xor` 只是 `.bin` 的加密形态，`apply_template` 对二者解析出的场景完全相同。
+
+#### 11.6.3 用法示例
+
+```python
+# 一键套用「晨光三重奏」场景（背景 + 三人立绘 + 首支 BGM 交叉淡入）
+sg.apply_template("templates/dawn_trio.json")        # 也可 .txt / .cfg / .bin / .xor
+yield sg.wait(1.0)
+
+# 多音乐：在模板的曲目列表里切换（单总线，交叉淡入，无硬切）
+sg.template_music(index=1)        # 切到第 2 首
+yield sg.wait(2.0)
+sg.template_next_music()          # 循环切下一首
+yield sg.wait(2.0)
+
+# 存档模板：把当前舞台存成任意格式，供以后直接 apply_template 调用
+sg.save_template("templates/my_scene.json")          # 或 fmt='txt'/'cfg'/'binary'/'encrypted'
+```
+
+仓库内置示例：`templates/default_project/templates/dawn_trio.{json,txt,cfg,bin,xor}`
+（五格式同源，演示多音乐 / 多场景 / 多人物）。重新生成二进制 / 加密示例用同目录的
+`make_templates.py`。
+
+### 11.7 美术优化样式表 `assets/style.css` + 设置里的复选栏 / Cosmetic CSS & effect checkboxes
+
+引擎支持一份**纯外观**的 CSS 子集文件 `assets/style.css`，让作者 / 玩家对画面观感做整体调优。
+它**只影响画面**，绝不参与任何游戏逻辑判定——剧情分支、选项、存读档、已读标记、变量、音频、
+快进策略等都与它无关。渲染器是它唯一的消费者。
+
+#### 11.7.1 文件位置与解析规则
+
+- 路径：项目根目录下的 `assets/style.css`（`run.exe` 通过 `ResourceArchive` 读取，
+  走 loose / `assets.rpa` / `assets.vpk` 同一套资源优先级）。
+- 解析是**尽力而为**：写错的规则只会被跳过并打一条 `warn` 日志，运行时不会崩溃。
+- 未知选择器 / 未知属性一律忽略。
+
+#### 11.7.2 支持的语法子集
+
+```css
+/* 背景 + 立绘的整体后处理滤镜（整屏一次性生效）。sprites 与 background 同义，
+   可单独为立绘层覆盖滤镜。 */
+background {
+    filter: brightness(1.05) contrast(1.02) saturate(1.10)
+            sepia(0.0) vignette(0.22) scanlines(0.0);
+}
+sprites { filter: saturate(1.10); }
+
+/* 对话框配色（全部可选）。不写则沿用引擎内置的紫色玻璃质感。 */
+ui.dialogue {
+    color: #f3f0ff;        /* 对话文字颜色   */
+    box-bg: #14101e;       /* 对话框渐变底色 */
+    box-border: #6a3ea8;   /* 对话框描边辉光 */
+}
+```
+
+`filter` 支持的滤镜函数与取值范围：
+
+| 函数 | 范围 | 含义 |
+| --- | --- | --- |
+| `brightness` | 0..2 | 亮度倍率（1 = 不变） |
+| `contrast` | 0..2 | 对比度（1 = 不变） |
+| `saturate` | 0..2 | 饱和度（1 = 原色；0 = 灰度） |
+| `sepia` | 0..1 | 棕褐色调强度 |
+| `vignette` | 0..1 | 暗角强度 |
+| `scanlines` | 0..1 | 扫描线强度 |
+| `hue-rotate` | 0..360 (deg) | 色相旋转（绕亮度轴，0 = 不变） |
+| `grayscale` | 0..1 | 额外去饱和（叠加在 `saturate` 之上） |
+| `invert` | 0..1 | 颜色反相强度（作用于最终成片） |
+
+> 上述九种滤镜全是**纯装饰**后处理，由 D3D12 单次全屏 pass 应用，绝不参与任何游戏
+> 逻辑判定。`brightness` / `contrast` / `saturate` 三项为**连续**值，仅由 `assets/style.css`
+> 作者定义（无玩家开关）。其余六项——`vignette` / `sepia` / `scanlines` / `hue-rotate` /
+> `grayscale` / `invert`——除 CSS 基线外，还在设置面板里暴露**玩家复选栏**开关
+> （受 `sg_project.json` `art_filters` 作者默认值影响；玩家手动切换后写入 `save/settings.json`）。
+
+颜色支持 `#rgb` / `#rrggbb` / `rgb(r,g,b)` / `rgba(r,g,b,a)` 四种写法。
+
+#### 11.7.3 设置面板里的复选栏 / Effect checkboxes
+
+设置面板新增**七类**复选栏（勾选框）：
+
+1. **全屏**（原滑块项改造成复选栏；仅当作者在 `sg_project.json` 里保留
+   `keys.fullscreen` 绑定时出现）。
+2. **暗角 Vignette**（`fx_vignette`）
+3. **棕褐 Sepia**（`fx_sepia`）
+4. **扫描线 Scanlines**（`fx_scanlines`）
+5. **色相旋转 Hue-rotate**（`fx_hue`）
+6. **灰度 Grayscale**（`fx_grayscale`）
+7. **反色 Invert**（`fx_invert`）
+
+勾选某一项即开启对应效果：强度优先取自 `assets/style.css` 里的数值，若作者没写则该效果用
+内置默认强度（暗角 0.5 / 棕褐 0.5 / 扫描线 0.35 / 色相旋转 15° / 灰度 1.0 / 反色 1.0）；
+取消勾选则该效果强制为 0。这六项美术开关与 `brightness` / `contrast` / `saturate` 三项是
+**叠加**关系——CSS 提供基线，复选栏做"开/关"层，二者都只改画面、不碰逻辑。
+
+> 当复选栏很多、一屏放不下时（如 720px 窗口下全屏开启时共 12 行），设置面板会**自动滚动**：
+> 键盘 ↑↓ 移动选中项时列表跟随滚动保持光标可见；**鼠标滚轮**直接拨动光标（每滚一格
+> `WM_MOUSEWHEEL` 消息算一格光标位移，快速拨动自动累加），列表同样跟随滚动；鼠标点击
+> 始终命中当前可见行。
+
+复选栏状态持久化在 `save/settings.json` 的 `fx_vignette` / `fx_sepia` / `fx_scanlines` /
+`fx_hue` / `fx_grayscale` / `fx_invert` 六个布尔字段里，重启后自动恢复。
+
+#### 11.7.4 作者在 `sg_project.json` 里的默认值 / Author defaults
+
+作者可在 `sg_project.json` 里用顶层 `art_filters` 对象预设玩家复选栏的**初始**状态
+（仅在玩家**首次运行**、即尚无 `save/settings.json` 时生效）：
+
+```json
+{
+  "art_filters": {
+    "vignette":  true,
+    "sepia":     false,
+    "scanlines": false,
+    "hue":       false,
+    "grayscale": false,
+    "invert":    false
+  }
+}
+```
+
+- 六个键名 `vignette` / `sepia` / `scanlines` / `hue` / `grayscale` / `invert` 一一对应
+  面板里的六个美术复选栏（布尔）。
+- 首次运行：玩家六个复选栏以作者默认值打勾/不打勾；若该效果在 CSS 里没写强度，
+  则套用内置默认强度（上表）。
+- 玩家一旦手动切换任一复选栏，其选择写入 `save/settings.json`，**此后作者的默认值不再覆盖**。
+- 纯装饰，绝不参与任何游戏逻辑判定（呼应"禁止 CSS 介入判定"约束）。
+
+#### 11.7.5 i18n 键
+
+| key | 默认值（zh / en） |
+| --- | --- |
+| `settings.vignette` | 暗角 / Vignette |
+| `settings.sepia` | 棕褐 / Sepia |
+| `settings.scanlines` | 扫描线 / Scanlines |
+| `settings.hue` | 色相旋转 / Hue Rotate |
+| `settings.grayscale` | 灰度 / Grayscale |
+| `settings.invert` | 反色 / Invert |
+
+> 这一节是 2026-08-30 阶段的快照。前面 §1–§10 的 API 描述在历史版本里仍然有效——
 > 新功能只做加法，不替换既有语义。

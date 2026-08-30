@@ -15,6 +15,7 @@
 
 #include "sunset/sunset.h"
 #include "sunset/persist.h"
+#include "sunset/style.h"   // cosmetic CSS-subset (VisualFilters + dialogue colours)
 #include "png_writer.h"
 #include "ui_geometry.h"
 #include "ui_strings.h"
@@ -52,6 +53,8 @@ using sunset::FontRenderer;
 using sunset::NineSlice;
 using sunset::Renderer;
 using sunset::ResourceArchive;
+using sunset::StyleSheet;       // cosmetic CSS-subset (VisualFilters + dialogue colours)
+using sunset::VisualFilters;
 using sunset::ScriptHost;
 using sunset::SoundHandle;
 using sunset::SoundType;
@@ -145,6 +148,8 @@ struct Options {
     std::wstring title  = L"SunsetGal";
     bool         vsync  = true;
     bool         vsync_overridden = false;  // --novsync beats "window.vsync"
+    bool         fullscreen = false;        // initial fullscreen (author-config / --fullscreen)
+    bool         fullscreen_overridden = false;  // --fullscreen / --windowed beat "window.fullscreen"
     bool         loose  = false;  // force loose files, ignore assets.vpk
 
     // Phase 7.5: window size overrides (also used to verify dynamic scaling).
@@ -170,6 +175,21 @@ struct Options {
     bool         no_audio   = false; // --no-audio: mute all audio (no BGM/SFX/voice)
     bool         trace      = false; // --trace: log each new script step to the console
     std::string  log_level;          // --log-level <trace|debug|info|warn|error>
+
+    // Phase 7 (art filters): author-configurable DEFAULTS for the player's
+    // "Vignette / Sepia / Scanlines" checkboxes in the Settings overlay.
+    // These seed the player's initial toggle state on a FIRST run (no
+    // save/settings.json yet). Once the player flips a checkbox, their choice
+    // is persisted in settings.json and overrides the author default. They are
+    // purely cosmetic — they never touch game logic (see the "禁止CSS介入判定"
+    // constraint). CSS file filters (assets/style.css) are applied on top,
+    // gated by these same player toggles.
+    bool         fx_vignette   = false; // author default for the Vignette checkbox
+    bool         fx_sepia      = false; // author default for the Sepia checkbox
+    bool         fx_scanlines  = false; // author default for the Scanlines checkbox
+    bool         fx_hue        = false; // author default for the Hue-rotate checkbox
+    bool         fx_grayscale  = false; // author default for the Grayscale checkbox
+    bool         fx_invert     = false; // author default for the Invert checkbox
                                       // -v / --verbose => "debug"
 };
 
@@ -189,6 +209,9 @@ struct Scene {
     FontHandle    font = sunset::kInvalidFont;  // DirectWrite-loaded font handle
     std::string   font_path;   // absolute path to the TTF font file (kept for script reload)
     std::string   last_bg, last_ch;
+    // Phase 6: per-slot character texture caches (keyed by slot name).
+    std::unordered_map<std::string, TextureHandle> char_tex_;
+    std::unordered_map<std::string, std::string>  last_char_path_;
     // P2 crossfade: independent cache handles/paths for the two backgrounds
     // that are blended simultaneously (old fades out, new fades in).
     TextureHandle xfade_prev_tex = sunset::kInvalidTexture;
@@ -197,6 +220,13 @@ struct Scene {
     std::string   xfade_new_path;
     std::string   title;
     float         angle = 0.0f;
+
+    // CSS `ui.dialogue` colour overrides (cosmetic only). Defaults match the
+    // built-in look; a parsed stylesheet may override any of them. These are
+    // applied to the dialogue box texture + text draw and never touch logic.
+    Color dialogue_text        = Color::kWhite;
+    Color dialogue_box_bg      = Color::rgb(0.062f, 0.055f, 0.118f);  // ~#10101e
+    Color dialogue_box_border  = Color::rgb(0.353f, 0.196f, 0.627f);  // ~#5a32a0
 
     // Phase 7.5: window-driven UI scaling. `ui_scale` is recomputed each frame
     // from the backbuffer height (1.0 == 720p design baseline) and used to scale
@@ -219,6 +249,30 @@ struct Scene {
     SoundHandle   bgm_handle = sunset::kInvalidSound;
     SoundHandle   sfx_handle = sunset::kInvalidSound;
     SoundHandle   voice_handle = sunset::kInvalidSound;  // Phase G3: voice
+
+    // P2 audio: smooth BGM volume modulation state. The runtime computes a
+    // combined modulation each frame (voice duck * screen-transition dip *
+    // sg.bgm_fade() sweep) and applies it on top of the commanded BGM volume
+    // (bgm_cmd_vol * master). Keeping it here (not in the engine) means one
+    // source of truth for "what should the BGM level be right now".
+    float   bgm_base_vol     = 1.0f;  // commanded BGM volume at play time
+    float   bgm_mod          = 1.0f;  // last applied combined modulation
+    float   bgm_duck         = 1.0f;  // current duck multiplier (1 = full)
+    float   bgm_duck_target  = 1.0f;  // duck target while a voice line plays
+    bool    bgm_fade_out     = false; // sg.bgm_fade() sweep in progress
+    float   bgm_fade_out_t   = 0.0f;  // elapsed seconds of the sweep
+    float   bgm_fade_out_dur = 1.0f;  // requested sweep duration
+
+    // P2 BGM crossfade (sg.bgm_crossfade()): a second BGM handle is loaded and
+    // faded in while the primary BGM fades out; on completion the primary is
+    // stopped/released and the incoming handle is promoted to primary. Both
+    // handles share the same modulation maths (duck * transition * sweep).
+    SoundHandle   bgm2_handle    = sunset::kInvalidSound; // incoming BGM
+    float         bgm2_base_vol  = 1.0f;  // commanded volume of incoming BGM
+    float         bgm2_mod       = 1.0f;  // last applied combined modulation
+    bool          bgm_xfade      = false; // crossfade sweep in progress
+    float         bgm_xfade_t    = 0.0f;  // elapsed seconds of the crossfade
+    float         bgm_xfade_dur  = 1.0f;  // requested crossfade duration
 
     // Author-configurable auto-advance (sg_project.json "auto_advance" seconds
     // per fully-revealed line; 0 = off). Timer counts up while a line is fully
@@ -443,6 +497,8 @@ void handle_audio_commands(AudioEngine& audio, ResourceArchive& res, Scene& scen
         script.pop_bgm_command();
         script.pop_sfx_command();
         script.pop_voice_command();
+        script.pop_bgm_fade_command();
+        script.pop_bgm_xfade_command();
         return;
     }
     // BGM command.
@@ -453,8 +509,21 @@ void handle_audio_commands(AudioEngine& audio, ResourceArchive& res, Scene& scen
                 audio.stop(scene.bgm_handle);
                 audio.release(scene.bgm_handle);
                 scene.bgm_handle = sunset::kInvalidSound;
+                // P2: clear modulation state so a later BGM starts clean.
+                scene.bgm_base_vol = 1.0f;
+                scene.bgm_mod = 1.0f;
+                scene.bgm_duck = 1.0f;
+                scene.bgm_duck_target = 1.0f;
+                scene.bgm_fade_out = false;
                 spdlog::info("[Demo] BGM stopped by script");
             }
+            // P2: also cancel any in-flight crossfade (incoming BGM).
+            if (scene.bgm2_handle != sunset::kInvalidSound) {
+                audio.stop(scene.bgm2_handle);
+                audio.release(scene.bgm2_handle);
+                scene.bgm2_handle = sunset::kInvalidSound;
+            }
+            scene.bgm_xfade = false;
         } else if (bgm_cmd.compare(0, 5, "play:") == 0) {
             const std::string path = bgm_cmd.substr(5);
             const float vol = script.bgm_volume();
@@ -465,6 +534,13 @@ void handle_audio_commands(AudioEngine& audio, ResourceArchive& res, Scene& scen
                 audio.release(scene.bgm_handle);
                 scene.bgm_handle = sunset::kInvalidSound;
             }
+            // P2: cancel any in-flight crossfade before loading the new primary.
+            if (scene.bgm2_handle != sunset::kInvalidSound) {
+                audio.stop(scene.bgm2_handle);
+                audio.release(scene.bgm2_handle);
+                scene.bgm2_handle = sunset::kInvalidSound;
+            }
+            scene.bgm_xfade = false;
 
             // Try loading from archive, then loose files.
             if (auto data = res.read(path)) {
@@ -474,11 +550,108 @@ void handle_audio_commands(AudioEngine& audio, ResourceArchive& res, Scene& scen
             }
             if (scene.bgm_handle != sunset::kInvalidSound) {
                 const float master = script.master_volume();
-                audio.set_volume(scene.bgm_handle, vol * master);
+                // P2: record the commanded volume; a fresh BGM also clears any
+                // lingering duck / fade-out so modulation starts clean.
+                scene.bgm_base_vol    = vol * master;
+                scene.bgm_mod         = 1.0f;
+                scene.bgm_duck        = 1.0f;
+                scene.bgm_duck_target = 1.0f;
+                scene.bgm_fade_out    = false;
+                audio.set_volume(scene.bgm_handle, scene.bgm_base_vol);
                 audio.play(scene.bgm_handle, true);
                 spdlog::info("[Demo] BGM '{}' playing (vol={})", path, vol);
             } else {
                 spdlog::warn("[Demo] BGM '{}' not found", path);
+            }
+        }
+    }
+
+    // P2: BGM fade-out request (sg.bgm_fade()). Start a sweep that the per-frame
+    // modulation update drives to silence and then stops the handle.
+    {
+        std::string bgm_fade_cmd = script.pop_bgm_fade_command();
+        if (!bgm_fade_cmd.empty() && bgm_fade_cmd == "out") {
+            if (scene.bgm_handle != sunset::kInvalidSound) {
+                scene.bgm_fade_out     = true;
+                scene.bgm_fade_out_t   = 0.0f;
+                scene.bgm_fade_out_dur = (std::max)(0.05f, script.bgm_fade_secs());
+                spdlog::info("[Demo] BGM fade-out requested ({}s)", scene.bgm_fade_out_dur);
+            } else {
+                spdlog::info("[Demo] bgm_fade ignored: no BGM playing");
+            }
+        }
+    }
+
+    // P2: BGM crossfade request (sg.bgm_crossfade()). The old primary BGM keeps
+    // playing; we load the new track into bgm2 at volume 0 and sweep both: old
+    // fades to silence, new fades up to bgm_xfade_vol. When no BGM is playing
+    // the runtime falls back to an immediate (no-sweep) play of the new track.
+    {
+        std::string bgm_xfade_cmd = script.pop_bgm_xfade_command();
+        if (!bgm_xfade_cmd.empty() && bgm_xfade_cmd.compare(0, 6, "xfade:") == 0) {
+            const std::string path = bgm_xfade_cmd.substr(6);
+
+            if (scene.bgm_handle == sunset::kInvalidSound) {
+                // No current BGM: behave like an immediate play (no sweep).
+                const float vol = script.bgm_xfade_vol();
+                // Stop any dangling incoming handle first.
+                if (scene.bgm2_handle != sunset::kInvalidSound) {
+                    audio.stop(scene.bgm2_handle);
+                    audio.release(scene.bgm2_handle);
+                    scene.bgm2_handle = sunset::kInvalidSound;
+                }
+                SoundHandle h = sunset::kInvalidSound;
+                if (auto data = res.read(path)) {
+                    h = audio.load_mem(data->data(), data->size(), SoundType::BGM);
+                } else {
+                    h = audio.load(path, SoundType::BGM);
+                }
+                if (h != sunset::kInvalidSound) {
+                    const float master = script.master_volume();
+                    scene.bgm_handle    = h;
+                    scene.bgm_base_vol  = vol * master;
+                    scene.bgm_mod       = 1.0f;
+                    scene.bgm_duck      = 1.0f;
+                    scene.bgm_duck_target = 1.0f;
+                    scene.bgm_fade_out  = false;
+                    scene.bgm_xfade     = false;
+                    audio.set_volume(h, scene.bgm_base_vol);
+                    audio.play(h, true);
+                    spdlog::info("[Demo] BGM crossfade -> immediate play '{}' (no prior BGM)", path);
+                } else {
+                    spdlog::warn("[Demo] BGM crossfade target '{}' not found", path);
+                }
+            } else {
+                // There is a primary BGM: cancel any previous incoming handle,
+                // load the new track at vol 0, and start the crossfade sweep.
+                if (scene.bgm2_handle != sunset::kInvalidSound) {
+                    audio.stop(scene.bgm2_handle);
+                    audio.release(scene.bgm2_handle);
+                    scene.bgm2_handle = sunset::kInvalidSound;
+                }
+                SoundHandle h = sunset::kInvalidSound;
+                if (auto data = res.read(path)) {
+                    h = audio.load_mem(data->data(), data->size(), SoundType::BGM);
+                } else {
+                    h = audio.load(path, SoundType::BGM);
+                }
+                if (h != sunset::kInvalidSound) {
+                    const float vol   = script.bgm_xfade_vol();
+                    const float master = script.master_volume();
+                    scene.bgm2_handle   = h;
+                    scene.bgm2_base_vol = vol * master;
+                    scene.bgm2_mod      = 1.0f;
+                    audio.set_volume(h, 0.0f);  // start silent, sweep up
+                    audio.play(h, true);
+                    scene.bgm_xfade      = true;
+                    scene.bgm_xfade_t    = 0.0f;
+                    scene.bgm_xfade_dur  = (std::max)(0.05f, script.bgm_xfade_secs());
+                    // A crossfade supersedes a pending fade-out on the primary.
+                    scene.bgm_fade_out   = false;
+                    spdlog::info("[Demo] BGM crossfade '{}' started ({}s)", path, scene.bgm_xfade_dur);
+                } else {
+                    spdlog::warn("[Demo] BGM crossfade target '{}' not found", path);
+                }
             }
         }
     }
@@ -531,9 +704,125 @@ void handle_audio_commands(AudioEngine& audio, ResourceArchive& res, Scene& scen
             audio.set_volume(h, master);
             audio.play(h, false);
             scene.voice_handle = h;
+            // P2: duck the BGM while this voice line plays; the per-frame
+            // modulation restores it to full once the voice finishes.
+            scene.bgm_duck_target = 0.35f;
             spdlog::info("[Demo] Voice '{}' playing", path);
         } else {
             spdlog::warn("[Demo] Voice '{}' not found", path);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P2: per-frame BGM volume modulation (audio fade / BGM cross).
+// Combines the following factors into the final BGM level(s):
+//   1. duck       — BGM dips while a character voice line plays, restored after.
+//   2. transition  — during a screen fade (to/from black) the BGM follows the
+//                    picture (音画同步淡入淡出). A background crossfade leaves the
+//                    BGM untouched (it carries no black frame to sync against).
+//   3. crossfade   — sg.bgm_crossfade(): old primary fades out (1-s) while the
+//                    new track fades in (s); on completion the new track is
+//                    promoted to primary and the old handle is stopped+released.
+//   4. fade-out    — sg.bgm_fade(secs) sweeps the current BGM to silence, then
+//                    stops it. A crossfade supersedes a pending fade-out.
+// Results are applied on top of the commanded BGM volume and only pushed to the
+// voice when they actually change (avoids per-frame churn).
+// ---------------------------------------------------------------------------
+void update_audio_modulation(AudioEngine& audio, Scene& scene, ScriptHost& script,
+                             float dt, bool audio_enabled) {
+    if (!audio_enabled) return;
+    if (scene.bgm_handle == sunset::kInvalidSound) return;
+
+    // 1. Voice duck: keep BGM ducked while the voice line is still rendering;
+    //    once it finishes, restore the duck target to full.
+    if (scene.voice_handle != sunset::kInvalidSound &&
+        !audio.is_playing(scene.voice_handle)) {
+        scene.bgm_duck_target = 1.0f;  // voice finished -> unduck
+    }
+    // Exponential smoothing toward the duck target (time constant ~50ms).
+    const float k = 1.0f - std::exp(-dt / 0.05f);
+    scene.bgm_duck += (scene.bgm_duck_target - scene.bgm_duck) * k;
+    if (scene.bgm_duck < 0.0f) scene.bgm_duck = 0.0f;
+    else if (scene.bgm_duck > 1.0f) scene.bgm_duck = 1.0f;
+
+    // 2. Screen-transition dip (solid fade_out / fade_in only; crossfade keeps BGM).
+    float trans = 1.0f;
+    if (script.fade_active() && !script.fade_crossfade()) {
+        trans = 1.0f - script.fade_alpha();
+    }
+
+    // Defensive: a crossfade with no incoming handle is meaningless — cancel it
+    // so the primary keeps playing at full (better than fading to silence).
+    if (scene.bgm_xfade && scene.bgm2_handle == sunset::kInvalidSound) {
+        scene.bgm_xfade = false;
+    }
+
+    // 3. Crossfade envelope s (0 = old only, 1 = new only). smoothstep.
+    float s = 1.0f;
+    if (scene.bgm_xfade) {
+        scene.bgm_xfade_t += dt;
+        const float t = (std::min)(1.0f, scene.bgm_xfade_t / scene.bgm_xfade_dur);
+        s = t * t * (3.0f - 2.0f * t);  // smoothstep
+        if (t >= 1.0f) {
+            // Sweep done: stop + release the old primary, promote incoming -> primary.
+            if (scene.bgm_handle != sunset::kInvalidSound) {
+                audio.stop(scene.bgm_handle);
+                audio.release(scene.bgm_handle);
+            }
+            scene.bgm_handle   = scene.bgm2_handle;
+            scene.bgm_base_vol = scene.bgm2_base_vol;
+            scene.bgm_mod      = 1.0f;
+            scene.bgm2_handle  = sunset::kInvalidSound;
+            scene.bgm_xfade    = false;
+            spdlog::info("[Demo] BGM crossfade completed; new track promoted to primary");
+        }
+    }
+
+    // 4. sg.bgm_fade() sweep on the *current* primary (silence + stop). A
+    //    crossfade supersedes it, so only run when no crossfade is active.
+    float fadeout = 1.0f;
+    if (scene.bgm_fade_out && !scene.bgm_xfade) {
+        scene.bgm_fade_out_t += dt;
+        const float t = (std::min)(1.0f, scene.bgm_fade_out_t / scene.bgm_fade_out_dur);
+        const float sm = t * t * (3.0f - 2.0f * t);  // smoothstep
+        fadeout = 1.0f - sm;
+        if (t >= 1.0f) {
+            audio.stop(scene.bgm_handle);
+            audio.release(scene.bgm_handle);
+            scene.bgm_handle = sunset::kInvalidSound;
+            scene.bgm_fade_out = false;
+            scene.bgm_duck = 1.0f;
+            scene.bgm_duck_target = 1.0f;
+            scene.bgm_mod = 1.0f;
+            spdlog::info("[Demo] BGM faded out and stopped");
+            return;  // handle now invalid; nothing more to apply this frame
+        }
+    }
+
+    // 5. Combine + apply (clamped to [0,1], only on real change). During a
+    //    crossfade the old BGM uses (1-s) and the incoming new BGM uses s;
+    //    otherwise just the primary at fadeout.
+    const float bus = scene.bgm_duck * trans;
+    if (scene.bgm_xfade && scene.bgm2_handle != sunset::kInvalidSound) {
+        const float old_mod = bus * (1.0f - s) * fadeout;
+        const float new_mod = bus * s;
+        if (std::fabs(old_mod - scene.bgm_mod) > 0.001f) {
+            scene.bgm_mod = old_mod;
+            const float v = (std::max)(0.0f, (std::min)(1.0f, scene.bgm_base_vol * old_mod));
+            audio.set_volume(scene.bgm_handle, v);
+        }
+        if (std::fabs(new_mod - scene.bgm2_mod) > 0.001f) {
+            scene.bgm2_mod = new_mod;
+            const float v = (std::max)(0.0f, (std::min)(1.0f, scene.bgm2_base_vol * new_mod));
+            audio.set_volume(scene.bgm2_handle, v);
+        }
+    } else {
+        const float mod = bus * fadeout;
+        if (std::fabs(mod - scene.bgm_mod) > 0.001f) {
+            scene.bgm_mod = mod;
+            const float v = (std::max)(0.0f, (std::min)(1.0f, scene.bgm_base_vol * mod));
+            audio.set_volume(scene.bgm_handle, v);
         }
     }
 }
@@ -754,14 +1043,19 @@ TextureHandle make_gradient_bg(Renderer& ren, int w, int h) {
     return ren.create_texture_rgba(w, h, px.data());
 }
 
-TextureHandle make_dialogue_box(Renderer& ren, int w, int h, int corner) {
+TextureHandle make_dialogue_box(Renderer& ren, int w, int h, int corner,
+                                Color box_bg = Color::rgb(0.062f, 0.055f, 0.118f),
+                                Color box_border = Color::rgb(0.353f, 0.196f, 0.627f)) {
     std::vector<std::uint8_t> px(static_cast<size_t>(w) * h * 4);
     const auto rr = [](int x, int y, int cx, int cy, int r) {
         const int dx = x - cx, dy = y - cy;
         return dx * dx + dy * dy <= r * r;
     };
-    // Border glow color (purple-ish).
-    constexpr int br = 90, bg = 50, bb = 160;
+    // Border glow colour (from the CSS `ui.dialogue { box-border }` override,
+    // or the built-in purple).
+    const int br = static_cast<int>(box_border.r * 255.0f);
+    const int bg = static_cast<int>(box_border.g * 255.0f);
+    const int bb = static_cast<int>(box_border.b * 255.0f);
     for (int y = 0; y < h; ++y) {
         const float t = static_cast<float>(y) / static_cast<float>(h);
         for (int x = 0; x < w; ++x) {
@@ -786,8 +1080,12 @@ TextureHandle make_dialogue_box(Renderer& ren, int w, int h, int corner) {
             }
             // Background: gradient from slightly lighter at top to darker at bottom.
             const float bg_t = 0.3f + 0.7f * t;
-            const int r0 = 28, g0 = 26, b0 = 48;
-            const int r1 = 16, g1 = 14, b1 = 30;
+            const int r0 = static_cast<int>(box_bg.r * 255.0f);
+            const int g0 = static_cast<int>(box_bg.g * 255.0f);
+            const int b0 = static_cast<int>(box_bg.b * 255.0f);
+            const int r1 = static_cast<int>(box_bg.r * 255.0f * 0.57f);
+            const int g1 = static_cast<int>(box_bg.g * 255.0f * 0.57f);
+            const int b1 = static_cast<int>(box_bg.b * 255.0f * 0.57f);
             int rr = static_cast<int>(r0 + (r1 - r0) * bg_t);
             int gg = static_cast<int>(g0 + (g1 - g0) * bg_t);
             int bb2 = static_cast<int>(b0 + (b1 - b0) * bg_t);
@@ -1519,22 +1817,30 @@ struct SettingsRowLayout {
     float track_x1 = 0;   // slider track right (px)
     float half_h  = 0;    // row band half-height (px)
 };
-static SettingsRowLayout settings_row_layout(int i, int w, int h, float F) {
+static SettingsRowLayout settings_row_layout(int i, int w, int h, float F, int scroll = 0) {
     const float tabW    = sunset_runtime::side_tab_width(F);
     const float panel_w = static_cast<float>(w) - tabW;
     SettingsRowLayout L{};
-    L.y        = static_cast<float>(h) * 0.30f + i * 56.0f * F;
+    // `scroll` shifts the whole list up so a tall (12-row) panel fits a 720px
+    // window; row `scroll` always sits at the panel top (0.30h). DRAW == HIT:
+    // both draw and hit-test go through this, so scroll stays consistent.
+    L.y        = static_cast<float>(h) * 0.30f + (i - scroll) * 56.0f * F;
     L.label_x  = tabW + 30.0f * F;
     L.track_x0 = tabW + panel_w * 0.42f;
     L.track_x1 = tabW + panel_w * 0.80f;
     L.half_h   = 22.0f * F;
     return L;
 }
-// Row index under (mx,my), or -1.
-static int settings_row_at(int mx, int my, int w, int h, float F) {
+// Row index under (mx,my), or -1. `fullscreen_enabled` controls whether the
+// 6th (fullscreen) row is present; `scroll` is the settings-list scroll offset.
+static int settings_row_at(int mx, int my, int w, int h, float F, bool fullscreen_enabled, int scroll) {
     (void)mx;
-    for (int i = 0; i < 5; ++i) {
-        const SettingsRowLayout L = settings_row_layout(i, w, h, F);
+    // 0..3 sliders, 4 language cycle, 5 fullscreen (checkbox, if enabled),
+    // 6/7/8 art-effect checkboxes (vignette / sepia / scanlines),
+    // 9/10/11 art-effect checkboxes (hue / grayscale / invert).
+    const int rows = fullscreen_enabled ? 12 : 11;
+    for (int i = scroll; i < rows; ++i) {   // only the visible (scrolled) rows
+        const SettingsRowLayout L = settings_row_layout(i, w, h, F, scroll);
         const float dy = static_cast<float>(my) - L.y;
         if (dy > -L.half_h && dy < L.half_h) return i;
     }
@@ -1542,9 +1848,9 @@ static int settings_row_at(int mx, int my, int w, int h, float F) {
 }
 // Slider-track hit test for `row`: returns the normalized fraction [0,1] under
 // (mx,my) on the track (clamped), or -1 if outside the (slightly enlarged) band.
-static float settings_slider_frac_at(int mx, int my, int w, int h, float F, int row) {
+static float settings_slider_frac_at(int mx, int my, int w, int h, float F, int row, int scroll) {
     if (row < 0) return -1.0f;
-    const SettingsRowLayout L = settings_row_layout(row, w, h, F);
+    const SettingsRowLayout L = settings_row_layout(row, w, h, F, scroll);
     const float dy = static_cast<float>(my) - L.y;
     if (dy <= -L.half_h * 1.8f || dy >= L.half_h * 1.8f) return -1.0f;
     const float fx = (static_cast<float>(mx) - L.track_x0) / (L.track_x1 - L.track_x0);
@@ -1552,22 +1858,26 @@ static float settings_slider_frac_at(int mx, int my, int w, int h, float F, int 
     return (std::max)(0.0f, (std::min)(1.0f, fx));
 }
 // Normalized fill fraction [0,1] for the slider of field `cursor`.
-static float setting_fill_frac(int cursor, const Settings& st) {
+// `fullscreen_on` is the live window state for the fullscreen row (cursor 5).
+static float setting_fill_frac(int cursor, const Settings& st, bool fullscreen_on) {
     if (cursor == 0) return st.master_volume;                 // 0..1
     if (cursor == 1) return st.text_speed / 120.0f;           // 0..120 cps
     if (cursor == 2) return (st.font_scale - 0.5f) / 2.5f;     // 0.5..3.0
     if (cursor == 3) return st.skip_mode ? 1.0f : 0.0f;        // 0/1 snap
+    if (cursor == 5) return fullscreen_on ? 1.0f : 0.0f;       // fullscreen 0/1
     return 0.0f;
 }
 // Numeric readout text for field `cursor`.
 static std::string setting_value_text(int cursor, const Settings& st,
-                                      const sunset_runtime::UiStrings& ui) {
+                                      const sunset_runtime::UiStrings& ui,
+                                      bool fullscreen_on) {
     if (cursor == 0) return std::to_string(static_cast<int>(st.master_volume * 100.0f)) + ui.get("settings.percent");
     if (cursor == 1) return st.text_speed > 0.0f
                               ? (std::to_string(static_cast<int>(st.text_speed)) + ui.get("settings.cps"))
                               : ui.get("settings.text_speed_default");
     if (cursor == 2) return std::to_string(st.font_scale) + ui.get("settings.scale_suffix");
     if (cursor == 3) return ui.get(st.skip_mode == 1 ? "settings.skip_mode_all" : "settings.skip_mode_read");
+    if (cursor == 5) return ui.get(fullscreen_on ? "settings.fullscreen_on" : "settings.fullscreen_off");
     return ui.current_lang_display();
 }
 
@@ -1575,7 +1885,9 @@ void draw_settings_overlay(Renderer& ren, ResourceArchive& res, const Scene& s,
                            const Settings& st, const sunset_runtime::UiStrings& ui,
                            int cursor, int w, int h, float F, bool save_enabled,
                            int num_entry_field, const std::string& num_buf,
-                           Color slot_bg_color, const std::string& slot_bg_image) {
+                           Color slot_bg_color, const std::string& slot_bg_image,
+                           bool fullscreen_enabled, bool fullscreen_on,
+                           int settings_scroll = 0) {
     const Color gold = Color::rgb(1.0f, 0.86f, 0.55f);
     const float tabW = sunset_runtime::side_tab_width(F);
     draw_overlay_background(ren, res, w, h, slot_bg_color, slot_bg_image);
@@ -1596,14 +1908,14 @@ void draw_settings_overlay(Renderer& ren, ResourceArchive& res, const Scene& s,
     // Selection plate behind the active row so it's obvious which field is
     // being edited. Geometry matches the input handler via settings_row_layout().
     {
-        const SettingsRowLayout L = settings_row_layout(cursor, w, h, F);
+        const SettingsRowLayout L = settings_row_layout(cursor, w, h, F, settings_scroll);
         const float plate_x = tabW + 10.0f * F;
         const float plate_w = static_cast<float>(w) - tabW - 20.0f * F;
         ren.draw_rect(plate_x, L.y - 22.0f * F, plate_w, 44.0f * F,
                       Color::rgba(accent.r, accent.g, accent.b, 0.16f));
     }
     const auto draw_row = [&](int i) {
-        const SettingsRowLayout L = settings_row_layout(i, w, h, F);
+        const SettingsRowLayout L = settings_row_layout(i, w, h, F, settings_scroll);
         const bool sel = (i == cursor);
         const Color dim = Color::rgba(ink.r, ink.g, ink.b, 0.45f);
         const Color c  = sel ? accent : ink;
@@ -1612,6 +1924,13 @@ void draw_settings_overlay(Renderer& ren, ResourceArchive& res, const Scene& s,
                                : (i == 1) ? "settings.text_speed"
                                : (i == 2) ? "settings.font_scale"
                                : (i == 3) ? "settings.skip_mode"
+                               : (i == 5) ? "settings.fullscreen"
+                               : (i == 6) ? "settings.vignette"
+                               : (i == 7) ? "settings.sepia"
+                               : (i == 8) ? "settings.scanlines"
+                               : (i == 9)  ? "settings.hue"
+                               : (i == 10) ? "settings.grayscale"
+                               : (i == 11) ? "settings.invert"
                                           : "settings.language";
         const float lp = 26.0f * F;
         ren.draw_text(s.font, ui.get(key.c_str()).c_str(), L.label_x, L.y - lp * 0.5f, lp, c);
@@ -1628,12 +1947,37 @@ void draw_settings_overlay(Renderer& ren, ResourceArchive& res, const Scene& s,
             ren.draw_text(s.font, "\u203a", cx + vw / 2.0f + g * 1.4f - gw / 2.0f, L.y - g * 0.5f, g, sel ? accent : dim);
             return;
         }
+        // Checkbox rows: fullscreen (5) + the six art-effect toggles (6..11).
+        if (i == 5 || (i >= 6 && i <= 11)) {
+            const bool checked = (i == 5)  ? fullscreen_on
+                                : (i == 6)  ? st.fx_vignette
+                                : (i == 7)  ? st.fx_sepia
+                                : (i == 8)  ? st.fx_scanlines
+                                : (i == 9)  ? st.fx_hue
+                                : (i == 10) ? st.fx_grayscale
+                                            : st.fx_invert;
+            const float bsz = 22.0f * F;
+            const float bx  = L.track_x0 + 4.0f * F;
+            const float bby = L.y - bsz * 0.5f;
+            // Unchecked box outline (subtle) + filled check square when ON.
+            ren.draw_rect(bx, bby, bsz, bsz, Color::rgba(ink.r, ink.g, ink.b, 0.20f));
+            const Color chk = sel ? accent : Color::rgba(accent.r, accent.g, accent.b, 0.75f);
+            if (checked) {
+                const float ip = 4.0f * F;
+                ren.draw_rect(bx + ip, bby + ip, bsz - 2.0f * ip, bsz - 2.0f * ip, chk);
+            }
+            // On/Off readout to the right of the box.
+            const std::string val = ui.get(checked ? "settings.fullscreen_on" : "settings.fullscreen_off");
+            const float vp = 24.0f * F;
+            ren.draw_text(s.font, val.c_str(), L.track_x1 + 16.0f * F, L.y - vp * 0.5f, vp, c);
+            return;
+        }
         // Slider track (background).
         const float th = 6.0f * F;
         ren.draw_rect(L.track_x0, L.y - th * 0.5f, L.track_x1 - L.track_x0, th,
                       Color::rgba(ink.r, ink.g, ink.b, 0.18f));
         // Fill + handle (accent when this row is selected).
-        const float frac   = setting_fill_frac(i, st);
+        const float frac   = setting_fill_frac(i, st, fullscreen_on);
         const float fill_w = (L.track_x1 - L.track_x0) * frac;
         const Color  fill_c = sel ? accent : Color::rgba(accent.r, accent.g, accent.b, 0.6f);
         if (fill_w > 0.5f)
@@ -1643,12 +1987,20 @@ void draw_settings_overlay(Renderer& ren, ResourceArchive& res, const Scene& s,
         ren.draw_rect(kx - kr, L.y - kr, kr * 2.0f, kr * 2.0f, sel ? accent : fill_c);
         // Numeric readout to the right of the track (editable by typing).
         std::string val = (i == num_entry_field && !num_buf.empty()) ? (num_buf + "_")
-                         : setting_value_text(i, st, ui);
+                         : setting_value_text(i, st, ui, fullscreen_on);
         const float vp = 24.0f * F;
         const float vx = L.track_x1 + 16.0f * F;
         ren.draw_text(s.font, val.c_str(), vx, L.y - vp * 0.5f, vp, c);
     };
-    for (int i = 0; i < 5; ++i) draw_row(i);
+    const int rows = fullscreen_enabled ? 12 : 11;
+    // Draw only rows within the viewport (scroll pushes the rest above/below).
+    const float bottom = static_cast<float>(h) - 8.0f * F;
+    for (int i = settings_scroll; i < rows; ++i) {
+        const SettingsRowLayout L = settings_row_layout(i, w, h, F, settings_scroll);
+        if (L.y - L.half_h > bottom) break;   // past the bottom edge
+        if (L.y + L.half_h < static_cast<float>(h) * 0.30f) continue;  // above the list top
+        draw_row(i);
+    }
     // Bottom hint: controls help.
     {
         const std::string hint = ui.get("settings.hint");
@@ -2251,20 +2603,30 @@ void draw_scene(Renderer& ren, ResourceArchive& res, Scene& s,
         }
     }
 
-    // Character sprite (script-driven).
-    if (!script.character().empty()) {
-        const TextureHandle ch = load_cached(ren, res, s.ch, script.character(), s.last_ch);
-        if (ch != sunset::kInvalidTexture) {
-            s.ch = ch;
-            int cw = 0, chh = 0;
-            ren.texture_size(ch, cw, chh);
-            if (cw > 0 && chh > 0) {
-                const float scale = static_cast<float>(h) * script.character_h() /
-                                    static_cast<float>(chh);
-                const float x = static_cast<float>(w) * script.character_x() + shx;
-                ren.draw_texture(ch, x, static_cast<float>(h) - chh * scale + shy,
-                                 cw * scale, chh * scale);
+    // Character sprites (script-driven, layered by z ascending). Each named
+    // slot is drawn back-to-front with its own tint and scale.
+    {
+        bool primary_set = false;
+        for (const auto& cv : script.characters()) {
+            if (!cv.visible || cv.path.empty()) continue;
+            TextureHandle& th = s.char_tex_[cv.name];
+            std::string& lp = s.last_char_path_[cv.name];
+            const TextureHandle tex = load_cached(ren, res, th, cv.path, lp);
+            if (tex != sunset::kInvalidTexture) {
+                th = tex;
+                int cw = 0, chh = 0;
+                ren.texture_size(tex, cw, chh);
+                if (cw > 0 && chh > 0) {
+                    const float scale = static_cast<float>(h) * cv.h /
+                                        static_cast<float>(chh) * cv.scale;
+                    const float x = static_cast<float>(w) * cv.x + shx;
+                    const float ybot = static_cast<float>(h) * (1.0f - cv.y) + shy;
+                    const float y = ybot - chh * scale;
+                    ren.draw_texture(tex, x, y, cw * scale, chh * scale,
+                                     Color::rgba(cv.tint_r, cv.tint_g, cv.tint_b, cv.tint_a));
+                }
             }
+            if (!primary_set) { s.last_ch = cv.path; primary_set = true; }
         }
     }
 
@@ -2359,9 +2721,10 @@ void draw_scene(Renderer& ren, ResourceArchive& res, Scene& s,
             // Shadow layer (offset by 1px, scaled with the UI).
             ren.draw_text_box(s.font, txt, txt_x + 1.0f * F, txt_y + 1.0f * F,
                               max_w, text_size, Color::rgba(0, 0, 0, 0.45f));
-            // Main text layer.
+            // Main text layer (colour comes from the CSS `ui.dialogue` override
+            // when set, otherwise the built-in near-white).
             ren.draw_text_box(s.font, txt, txt_x, txt_y,
-                              max_w, text_size, Color::rgba(1, 1, 1, 0.96f));
+                              max_w, text_size, s.dialogue_text);
         }
 
         // ---- Menu: choices rendered as on-screen buttons (NOT inside the
@@ -2558,6 +2921,12 @@ int main(int argc, char** argv) {
         } else if (a == "--novsync") {
             opt.vsync = false;
             opt.vsync_overridden = true;
+        } else if (a == "--fullscreen") {
+            opt.fullscreen = true;
+            opt.fullscreen_overridden = true;   // beat "window.fullscreen"
+        } else if (a == "--windowed") {
+            opt.fullscreen = false;
+            opt.fullscreen_overridden = true;   // beat "window.fullscreen"
         } else if (a == "--loose") {
             opt.loose = true;
         } else if (a == "--width" && i + 1 < argc) {
@@ -2586,7 +2955,7 @@ int main(int argc, char** argv) {
         } else if (a == "--pause") {
             opt.pause = true;
         } else if (a == "--start-mode" && i + 1 < argc) {
-            opt.start_mode = argv[++i];   // "save" | "load"
+            opt.start_mode = argv[++i];   // "save" | "load" | "settings"
         } else if (a == "--auto-quick-save") {
             opt.auto_quick_save = true;   // headless quick-save to slot 1 (thumbnail gen)
         } else if (a == "--crossfade") {
@@ -2606,9 +2975,14 @@ int main(int argc, char** argv) {
                    "[--title T] [--novsync] [--width W] [--height H] "
                    "[--font path.ttf] [--font-size px] "
                    "[--bg-color R,G,B] [--text-speed cps] [--pause]\n"
+                   "  Window:\n"
+                   "    --fullscreen        Start in borderless fullscreen (beats window.fullscreen).\n"
+                   "    --windowed          Start windowed (beats window.fullscreen).\n"
+                   "                       Players can toggle at runtime with F11 unless the author\n"
+                   "                       disables it via \"keys.fullscreen\": \"\" in sg_project.json.\n"
                    "  Slot picker:\n"
-                   "    --start-mode save|load  Force-open the save/load slot picker\n"
-                   "                             (use with --shot to verify thumbnails).\n"
+                   "    --start-mode save|load|settings  Force-open the save/load picker or\n"
+                   "                             Settings overlay (use with --shot to verify).\n"
                    "    --auto-quick-save        Quick-save to slot 1 on the first story frame\n"
                    "    --crossfade              Crossfade BG.jpg -> title.png at start (verify)\n"
                    "                             (headless: generates a real slot_1.png).\n"
@@ -2656,6 +3030,14 @@ int main(int argc, char** argv) {
 
     const fs::path manifest_path = project_root / "sg_project.json";
     const std::string manifest = fs::exists(manifest_path) ? read_file(manifest_path) : "";
+    // Whether the author explicitly set window.fullscreen in sg_project.json
+    // (vs. leaving it absent). An explicit author choice beats the player's
+    // persisted fullscreen preference at launch.
+    bool config_fullscreen_present = false;
+    // Whether the player fullscreen toggle is available at all. False when the
+    // author unbinds it via "keys.fullscreen": "" (disables both the F11 key
+    // and the Settings-overlay row). Computed after the key bindings are parsed.
+    bool fullscreen_enabled = false;
     // Project-customizable UI text: every overlay string lives in UiStrings
     // and can be overridden via the "ui_strings" object in sg_project.json.
     // Missing keys keep the built-in defaults (see ui_strings.h).
@@ -2671,6 +3053,10 @@ int main(int argc, char** argv) {
     if (!manifest.empty()) {
         ui_strings.apply_json(json_object_value(manifest, "ui_strings"));
         key_bindings.apply_json(json_object_value(manifest, "keys"));
+        // Player fullscreen toggle availability: the author can disable it by
+        // unbinding the key ("keys.fullscreen": ""); that hides both the F11
+        // hotkey and the Settings-overlay row.
+        fullscreen_enabled = (key_bindings.fullscreen != 0);
         const auto name = json_str_value(manifest, "name");
         if (!name.empty()) opt.title = utf8_to_wide(name);
         // Phase 7: read font settings from sg_project.json. The font *path*
@@ -2700,9 +3086,27 @@ int main(int argc, char** argv) {
         const std::string sbc = json_str_value(manifest, "slot_bg_color");
         if (!sbc.empty()) slot_bg_color = parse_hex_color(sbc, slot_bg_color);
         slot_bg_image = json_str_value(manifest, "slot_bg_image");
+        // Phase 7 (art filters): author defaults for the player's three
+        // cosmetic checkboxes. Read from an optional "art_filters" object:
+        //   "art_filters": { "vignette": true, "sepia": false, "scanlines": false }
+        // Absent keys fall back to false. These only seed a first-run; a
+        // persisted player choice always wins afterwards.
+        const std::string art_filters = json_object_value(manifest, "art_filters");
+        if (!art_filters.empty()) {
+            opt.fx_vignette  = json_bool_value(art_filters, "vignette",  opt.fx_vignette);
+            opt.fx_sepia     = json_bool_value(art_filters, "sepia",     opt.fx_sepia);
+            opt.fx_scanlines = json_bool_value(art_filters, "scanlines", opt.fx_scanlines);
+            opt.fx_hue       = json_bool_value(art_filters, "hue",       opt.fx_hue);
+            opt.fx_grayscale = json_bool_value(art_filters, "grayscale", opt.fx_grayscale);
+            opt.fx_invert    = json_bool_value(art_filters, "invert",    opt.fx_invert);
+        }
         // "window" block: title / width / height / vsync / bg_color. CLI flags
         // (--title/--width/--height/--novsync/--bg-color) take precedence.
         const std::string win = json_object_value(manifest, "window");
+        // Whether the author explicitly set window.fullscreen (vs. leaving it
+        // absent). Used so an explicit author choice beats the player's
+        // persisted preference (see cfg.fullscreen below).
+        config_fullscreen_present = (win.find("\"fullscreen\"") != std::string::npos);
         if (!win.empty()) {
             const std::string wt = json_str_value(win, "title");
             if (!wt.empty()) opt.title = utf8_to_wide(wt);
@@ -2712,6 +3116,9 @@ int main(int argc, char** argv) {
             if (opt.win_h <= 0 && wh > 0) opt.win_h = wh;
             if (!opt.vsync_overridden) {
                 opt.vsync = json_bool_value(win, "vsync", opt.vsync);
+            }
+            if (!opt.fullscreen_overridden) {
+                opt.fullscreen = json_bool_value(win, "fullscreen", opt.fullscreen);
             }
             if (!opt.has_bg_color) {
                 const std::string bc = json_str_value(win, "bg_color");
@@ -2726,6 +3133,32 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Phase 7 (art filters): on a FIRST run (no save/settings.json yet) the
+    // player's three cosmetic checkboxes start from the author's
+    // sg_project.json "art_filters" defaults (parsed just above). Once the
+    // player toggles them, their choice is written to settings.json and
+    // overrides the author default on subsequent launches. This keeps the
+    // author in control of the baseline look while still letting the player
+    // opt in/out at runtime. Purely cosmetic — never touches game logic.
+    {
+        const bool fresh_run = !fs::exists(project_root / "save" / "settings.json");
+        if (fresh_run) {
+            settings.fx_vignette  = opt.fx_vignette;
+            settings.fx_sepia     = opt.fx_sepia;
+            settings.fx_scanlines = opt.fx_scanlines;
+            settings.fx_hue       = opt.fx_hue;
+            settings.fx_grayscale = opt.fx_grayscale;
+            settings.fx_invert    = opt.fx_invert;
+            if (opt.fx_vignette || opt.fx_sepia || opt.fx_scanlines ||
+                opt.fx_hue || opt.fx_grayscale || opt.fx_invert) {
+                spdlog::info("[ArtFilters] first-run defaults from sg_project.json: "
+                             "vignette={} sepia={} scanlines={} hue={} grayscale={} invert={}",
+                             opt.fx_vignette, opt.fx_sepia, opt.fx_scanlines,
+                             opt.fx_hue, opt.fx_grayscale, opt.fx_invert);
+            }
+        }
+    }
+
     // Apply the persisted UI language (defaults to "zh"; set_lang() is a
     // no-op for unknown locales, so an out-of-range saved value is safe).
     ui_strings.set_lang(settings.lang);
@@ -2735,6 +3168,14 @@ int main(int argc, char** argv) {
     cfg.width       = opt.win_w > 0 ? opt.win_w : 1280;
     cfg.height      = opt.win_h > 0 ? opt.win_h : 720;
     cfg.vsync       = opt.vsync;
+    // Initial fullscreen precedence: CLI flag > author "window.fullscreen" >
+    // the player's persisted choice (save/settings.json) > default (windowed).
+    // An explicit author config wins over the persisted value so the author's
+    // baseline is always honored; only when the author stays silent do we
+    // remember the player's last F11 toggle.
+    if (opt.fullscreen_overridden)      cfg.fullscreen = opt.fullscreen;
+    else if (config_fullscreen_present) cfg.fullscreen = opt.fullscreen;
+    else                                 cfg.fullscreen = settings.fullscreen;
     cfg.projectRoot = opt.project_dir;
 
     // Packaging model: prefer a compiled game.pyd container, then a game/
@@ -2803,9 +3244,51 @@ int main(int argc, char** argv) {
                                                       cfg.mainPageModule);
     if (!mp_from_python) parse_main_page(ren, res, project_root, mp);
     ren.set_grayscale(mp.grayscale);
+
+    // ------------------------------------------------------------------------
+    // Cosmetic CSS stylesheet (`assets/style.css`) — ART OPTIMIZATION ONLY.
+    // It can NEVER affect game logic; the renderer is its sole consumer. A bad
+    // file is logged and ignored (best-effort parse), so authoring mistakes
+    // never crash the runtime.
+    // ------------------------------------------------------------------------
+    StyleSheet style_sheet;
+    if (auto css = res.read("assets/style.css")) {
+        std::string err;
+        style_sheet = StyleSheet::parse(
+            std::string(reinterpret_cast<const char*>(css->data()), css->size()), &err);
+        if (!err.empty()) spdlog::warn("[Style] assets/style.css: {}", err);
+        spdlog::info("[Style] assets/style.css parsed (filters {})",
+                     style_sheet.background_filters().active() ? "active" : "identity");
+    }
+    // Fold the CSS dialogue colours into the scene (opt-in per field).
+    if (style_sheet.dialogue().text_set)        scene.dialogue_text       = style_sheet.dialogue().text;
+    if (style_sheet.dialogue().box_bg_set)      scene.dialogue_box_bg     = style_sheet.dialogue().box_bg;
+    if (style_sheet.dialogue().box_border_set)  scene.dialogue_box_border = style_sheet.dialogue().box_border;
+
+    // Compose the active visual-filter stack: CSS defaults, gated by the
+    // player's effect checkboxes (Settings overlay). When a checkbox is OFF the
+    // effect is forced to 0; when ON it uses the CSS strength (or a sensible
+    // default if the file didn't set it). Called again whenever a checkbox flips.
+    const auto apply_visual_filters = [&]() {
+        VisualFilters vf = style_sheet.background_filters();
+        // Preserve the author's startup saturation unless the CSS overrides it.
+        const float author_sat = 1.0f + static_cast<float>(mp.grayscale) / 128.0f;
+        if (vf.saturate == 1.0f && author_sat != 1.0f) vf.saturate = author_sat;
+        vf.vignette  = settings.fx_vignette  ? (vf.vignette  > 0.0f ? vf.vignette  : 0.5f)  : 0.0f;
+        vf.sepia     = settings.fx_sepia     ? (vf.sepia     > 0.0f ? vf.sepia     : 0.5f)  : 0.0f;
+        vf.scanlines = settings.fx_scanlines ? (vf.scanlines > 0.0f ? vf.scanlines : 0.35f) : 0.0f;
+        // hue-rotate / grayscale / invert — same "CSS wins, else checkbox default" rule.
+        vf.hue       = settings.fx_hue       ? (vf.hue       != 0.0f ? vf.hue       : 15.0f) : 0.0f;
+        vf.grayscale = settings.fx_grayscale ? (vf.grayscale > 0.0f ? vf.grayscale : 1.0f)  : 0.0f;
+        vf.invert    = settings.fx_invert    ? (vf.invert    > 0.0f ? vf.invert    : 1.0f)  : 0.0f;
+        ren.set_visual_filters(vf);
+    };
+    apply_visual_filters();
+
     enum class RunMode { MainPage, Story, Settings, LoadSlots, Pause, SaveSlots, Backlog };
     RunMode mode = (mp.loaded && !mp.buttons.empty()) ? RunMode::MainPage : RunMode::Story;
     int mp_settings_cursor = 0;  // which setting field is selected
+    int mp_settings_scroll = 0;  // settings-list scroll offset (keeps tall panels on-screen)
     bool mp_settings_dragging = false;  // slider drag in progress on the selected field
     bool mp_num_entry = false;    // numeric-entry mode for the selected continuous field
     std::string mp_num_buf;       // digits typed during numeric entry (drag slider + numeric input)
@@ -2852,6 +3335,13 @@ int main(int argc, char** argv) {
         mode = RunMode::LoadSlots;
         mp_slot_cursor = 0;
         overlay_return_to = RunMode::Story;
+    } else if (opt.start_mode == "settings") {
+        // --start-mode settings: force-open the Settings overlay so `--shot`
+        // can verify the 6th (fullscreen) row + the rest of the panel
+        // headlessly (same idea as --pause / --start-mode save|load).
+        mode = RunMode::Settings;
+        mp_settings_cursor = 0;
+        overlay_return_to = RunMode::Story;
     }
     // --auto-quick-save: skip the main page so the story runs immediately and
     // the first-frame quick-save hook below fires (headless thumbnail gen).
@@ -2876,7 +3366,8 @@ int main(int argc, char** argv) {
     if (auto box = res.read("assets/ui/dialogue_box.png")) {
         scene.box = ren.load_texture_mem(box->data(), box->size());
     }
-    if (scene.box == sunset::kInvalidTexture) scene.box = make_dialogue_box(ren, 320, 180, 20);
+    if (scene.box == sunset::kInvalidTexture)
+        scene.box = make_dialogue_box(ren, 320, 180, 20, scene.dialogue_box_bg, scene.dialogue_box_border);
     if (scene.panel_tex == sunset::kInvalidTexture)
         scene.panel_tex = make_round_panel(ren, 240, 160, 18);
     scene.orb = make_orb(ren, 64);
@@ -2970,7 +3461,10 @@ int main(int argc, char** argv) {
         if (auto bgm = res.read("assets/audio/bgm/theme.wav")) {
             scene.bgm_handle = app.audio().load_mem(bgm->data(), bgm->size(), SoundType::BGM);
             if (scene.bgm_handle != sunset::kInvalidSound) {
-                app.audio().set_volume(scene.bgm_handle, 0.6f);
+                // P2: record the commanded volume so the per-frame modulation
+                // (duck / transition sync / fade-out) has a correct baseline.
+                scene.bgm_base_vol = 0.6f;
+                app.audio().set_volume(scene.bgm_handle, scene.bgm_base_vol);
                 app.audio().play(scene.bgm_handle, true);
                 spdlog::info("[Demo] BGM playing (handle {})", scene.bgm_handle);
             }
@@ -3025,6 +3519,7 @@ int main(int argc, char** argv) {
     int last_trace_step = -1;        // --trace: last step already logged
     bool hud_visible    = opt.debug; // --debug shows HUD; toggle live with F3
     bool f3_was_down    = false;     // edge-detect F3 so holding it doesn't flip every frame
+    bool fullscreen_key_was_down = false;  // edge-detect F11 toggle (author-config key)
     float  ema_fps      = 60.0f;     // smoothed FPS for the debug HUD
     auto prev_frame_t   = std::chrono::steady_clock::now();
     while (!app.window().should_close()) {
@@ -3069,6 +3564,21 @@ int main(int argc, char** argv) {
             const bool f3 = kb(VK_F3);
             if (f3 && !f3_was_down) hud_visible = !hud_visible;
             f3_was_down = f3;
+        }
+
+        // Player fullscreen toggle (default F11, configurable via keys.fullscreen
+        // in sg_project.json; set to "" to disable). Edge-detected so a held key
+        // flips exactly once. Works in every mode (title / story / overlays).
+        {
+            const bool fs_key = kb(key_bindings.fullscreen);
+            if (fs_key && !fullscreen_key_was_down) {
+                app.window().toggle_fullscreen();
+                // Remember the player's choice across runs (author config still
+                // wins at next launch via the precedence above).
+                settings.fullscreen = app.window().is_fullscreen();
+                save_settings(project_root, settings);
+            }
+            fullscreen_key_was_down = fs_key;
         }
 
         // Whether the player currently has a real play position worth saving.
@@ -3216,6 +3726,48 @@ int main(int argc, char** argv) {
                     }
                     return;
                 }
+                if (c == 5) {                          // Fullscreen — ←/→ toggles
+                    app.window().toggle_fullscreen();
+                    settings.fullscreen = app.window().is_fullscreen();
+                    save_settings(project_root, settings);
+                    return;
+                }
+                if (c == 6) {                          // Art effect: vignette
+                    settings.fx_vignette = !settings.fx_vignette;
+                    apply_visual_filters();
+                    save_settings(project_root, settings);
+                    return;
+                }
+                if (c == 7) {                          // Art effect: sepia
+                    settings.fx_sepia = !settings.fx_sepia;
+                    apply_visual_filters();
+                    save_settings(project_root, settings);
+                    return;
+                }
+                if (c == 8) {                          // Art effect: scanlines
+                    settings.fx_scanlines = !settings.fx_scanlines;
+                    apply_visual_filters();
+                    save_settings(project_root, settings);
+                    return;
+                }
+                if (c == 9) {                          // Art effect: hue-rotate
+                    settings.fx_hue = !settings.fx_hue;
+                    apply_visual_filters();
+                    save_settings(project_root, settings);
+                    return;
+                }
+                if (c == 10) {                         // Art effect: grayscale
+                    settings.fx_grayscale = !settings.fx_grayscale;
+                    apply_visual_filters();
+                    save_settings(project_root, settings);
+                    return;
+                }
+                if (c == 11) {                         // Art effect: invert
+                    settings.fx_invert = !settings.fx_invert;
+                    apply_visual_filters();
+                    save_settings(project_root, settings);
+                    return;
+                }
                 if (c == 3) { set_setting(3, settings.skip_mode ? 0.0f : 1.0f); return; }
                 const float step = (c == 0) ? 0.05f : (c == 1) ? 5.0f : 0.1f;
                 const float cur  = (c == 0) ? settings.master_volume
@@ -3237,15 +3789,43 @@ int main(int argc, char** argv) {
                     mp_settings_dragging = false; mp_num_entry = false; mp_num_buf.clear();
                     mp_slot_cursor = 0; mode = RunMode::LoadSlots;
                 } else {
-                    const int row = settings_row_at(mx, my, kW, kH, kF);
+                    const int row = settings_row_at(mx, my, kW, kH, kF, fullscreen_enabled, mp_settings_scroll);
                     if (row >= 0) {
                         mp_settings_cursor = row;
                         mp_num_entry = false; mp_num_buf.clear();
                         if (row == 4) {               // language: ‹ / › halves cycle
-                            const SettingsRowLayout L = settings_row_layout(row, kW, kH, kF);
+                            const SettingsRowLayout L = settings_row_layout(row, kW, kH, kF, mp_settings_scroll);
                             adjust_setting(mx < (L.track_x0 + L.track_x1) * 0.5f ? -1 : +1);
+                        } else if (row == 5) {        // fullscreen: click toggles
+                            app.window().toggle_fullscreen();
+                            settings.fullscreen = app.window().is_fullscreen();
+                            save_settings(project_root, settings);
+                        } else if (row == 6) {        // art effect: vignette
+                            settings.fx_vignette = !settings.fx_vignette;
+                            apply_visual_filters();
+                            save_settings(project_root, settings);
+                        } else if (row == 7) {        // art effect: sepia
+                            settings.fx_sepia = !settings.fx_sepia;
+                            apply_visual_filters();
+                            save_settings(project_root, settings);
+                        } else if (row == 8) {        // art effect: scanlines
+                            settings.fx_scanlines = !settings.fx_scanlines;
+                            apply_visual_filters();
+                            save_settings(project_root, settings);
+                        } else if (row == 9) {        // art effect: hue-rotate
+                            settings.fx_hue = !settings.fx_hue;
+                            apply_visual_filters();
+                            save_settings(project_root, settings);
+                        } else if (row == 10) {       // art effect: grayscale
+                            settings.fx_grayscale = !settings.fx_grayscale;
+                            apply_visual_filters();
+                            save_settings(project_root, settings);
+                        } else if (row == 11) {       // art effect: invert
+                            settings.fx_invert = !settings.fx_invert;
+                            apply_visual_filters();
+                            save_settings(project_root, settings);
                         } else {                      // slider: jump + start drag
-                            const float frac = settings_slider_frac_at(mx, my, kW, kH, kF, row);
+                            const float frac = settings_slider_frac_at(mx, my, kW, kH, kF, row, mp_settings_scroll);
                             if (frac >= 0.0f) {
                                 mp_settings_dragging = true;
                                 const auto [lo, hi] = minmax(row);
@@ -3260,7 +3840,7 @@ int main(int argc, char** argv) {
             // a value on the track (y is ignored so the drag stays smooth).
             if (mp_settings_dragging && mp_settings_cursor <= 3) {
                 if (app.window().is_mouse_down()) {
-                    const SettingsRowLayout L = settings_row_layout(mp_settings_cursor, kW, kH, kF);
+                    const SettingsRowLayout L = settings_row_layout(mp_settings_cursor, kW, kH, kF, mp_settings_scroll);
                     float fx = (static_cast<float>(app.window().mouse_x()) - L.track_x0) / (L.track_x1 - L.track_x0);
                     fx = (std::max)(0.0f, (std::min)(1.0f, fx));
                     const auto [lo, hi] = minmax(mp_settings_cursor);
@@ -3271,10 +3851,32 @@ int main(int argc, char** argv) {
             }
 
             // Keyboard: ↑↓ select (cancels any numeric entry), ←→ nudge.
+            {
+                // Mouse wheel: nudge the cursor by the accumulated notch count
+                // before the clamp+scroll-adjust below, so the list follows
+                // the wheel in the same frame (no one-frame lag). Cancels any
+                // in-progress numeric entry, matching the ↑↓ handler below.
+                const int wn = app.window().consume_wheel();
+                if (wn != 0) {
+                    mp_settings_cursor += wn;
+                    mp_num_entry = false; mp_num_buf.clear();
+                }
+                const int s_rows = fullscreen_enabled ? 12 : 11;
+                const float s_avail = static_cast<float>(kH) * 0.70f - 24.0f * kF;
+                const int s_maxvis = (std::max)(1, (int)((s_avail / (56.0f * kF)) + 1.0f));
+                const int s_maxscroll = (std::max)(0, s_rows - s_maxvis);
+                // Keep the selected row on-screen as the list scrolls.
+                if (mp_settings_cursor < 0) mp_settings_cursor = 0;
+                if (mp_settings_cursor >= s_rows) mp_settings_cursor = s_rows - 1;
+                if (mp_settings_cursor < mp_settings_scroll) mp_settings_scroll = mp_settings_cursor;
+                if (mp_settings_cursor >= mp_settings_scroll + s_maxvis)
+                    mp_settings_scroll = mp_settings_cursor - s_maxvis + 1;
+                mp_settings_scroll = (std::max)(0, (std::min)(mp_settings_scroll, s_maxscroll));
+            }
             if (kb(key_bindings.up) && mp_settings_cursor > 0) {
                 mp_settings_cursor--; mp_num_entry = false; mp_num_buf.clear();
             }
-            if (kb(key_bindings.down) && mp_settings_cursor < 4) {
+            if (kb(key_bindings.down) && mp_settings_cursor < (fullscreen_enabled ? 11 : 10)) {
                 mp_settings_cursor++; mp_num_entry = false; mp_num_buf.clear();
             }
 
@@ -3319,6 +3921,20 @@ int main(int argc, char** argv) {
                 mode = overlay_return_to;
             }
         } else if (mode == RunMode::LoadSlots) {
+            // Mouse wheel: drain always (so confirm-dialog time doesn't
+            // accumulate wheel events), but only flip pages when not in a
+            // confirm sub-dialog. Page-flip keeps the local offset so the
+            // cursor lands on the same relative slot on the next page.
+            {
+                const int wn = app.window().consume_wheel();
+                if (wn != 0 && slot_confirm == SlotConfirm::None) {
+                    const int per   = sunset_runtime::kSlotsPerPage;
+                    const int pages = (sunset_runtime::kSlotTotal + per - 1) / per;
+                    int page = mp_slot_cursor / per;
+                    page = (std::max)(0, (std::min)(pages - 1, page + wn));
+                    mp_slot_cursor = page * per + (mp_slot_cursor % per);
+                }
+            }
             // P2: a delete confirmation dialog suspends normal navigation.
             if (slot_confirm != SlotConfirm::None) {
                 if (kb(key_bindings.left) || kb(key_bindings.up))   confirm_choice = 0;
@@ -3439,6 +4055,16 @@ int main(int argc, char** argv) {
             // frozen frame of the current scene. Input is ignored while the
             // fade-out to the title screen / quit is playing.
             if (!mp_leaving) {
+            // Mouse wheel: move the pause-menu cursor (6 entries: 0..5).
+            // Consumed here only while input is accepted; during the leaving
+            // fade the existing !mp_leaving guard already blocks ↑↓, so the
+            // wheel waits for the next non-leaving frame.
+            {
+                const int wn = app.window().consume_wheel();
+                if (wn != 0) {
+                    pause_cursor = (std::max)(0, (std::min)(5, pause_cursor + wn));
+                }
+            }
             if (kb(key_bindings.up)   && pause_cursor > 0) pause_cursor--;
             if (kb(key_bindings.down) && pause_cursor < 5) pause_cursor++;
             const int hover = pause_button_at(6,
@@ -3508,6 +4134,18 @@ int main(int argc, char** argv) {
             }
             }
         } else if (mode == RunMode::SaveSlots) {
+            // Mouse wheel: drain always, page-flip only outside confirm.
+            // Same logic as the LoadSlots handler — see the comment there.
+            {
+                const int wn = app.window().consume_wheel();
+                if (wn != 0 && slot_confirm == SlotConfirm::None) {
+                    const int per   = sunset_runtime::kSlotsPerPage;
+                    const int pages = (sunset_runtime::kSlotTotal + per - 1) / per;
+                    int page = save_slot_cursor / per;
+                    page = (std::max)(0, (std::min)(pages - 1, page + wn));
+                    save_slot_cursor = page * per + (save_slot_cursor % per);
+                }
+            }
             // Saving is blocked before the story actually starts (title screen
             // / a not-yet-run script) so we never write a broken empty slot
             // (bg:"", step:0) that then fails to load. `save_enabled` is the
@@ -3660,6 +4298,23 @@ int main(int argc, char** argv) {
             // mouse hover) move the cursor; Enter / click jumps back to the
             // selected line via replay_to (deterministic re-entry — the same
             // mechanism save/load uses, so the scene reconstructs exactly).
+            // Mouse wheel: scroll the history list. The visible window hugs
+            // the cursor via backlog_window_start, so a wheel burst flies
+            // through older/newer entries automatically.
+            {
+                const int wn = app.window().consume_wheel();
+                if (wn != 0 && !backlog.empty()) {
+                    if (wn > 0) {
+                        backlog_cursor = (std::min)(
+                            backlog_cursor + static_cast<size_t>(wn),
+                            backlog.size() - 1);
+                    } else {
+                        const size_t dec = static_cast<size_t>(-wn);
+                        backlog_cursor = backlog_cursor > dec
+                            ? backlog_cursor - dec : size_t{0};
+                    }
+                }
+            }
             if (kb(key_bindings.cancel)) {
                 mode = RunMode::Story;
             }
@@ -3952,7 +4607,9 @@ int main(int argc, char** argv) {
             draw_settings_overlay(ren, res, scene, settings, ui_strings, mp_settings_cursor,
                                   ren.width(), ren.height(), scene.ui_scale, save_enabled,
                                   mp_num_entry ? mp_settings_cursor : -1, mp_num_buf,
-                                  slot_bg_color, slot_bg_image);
+                                  slot_bg_color, slot_bg_image,
+                                  fullscreen_enabled, app.window().is_fullscreen(),
+                                  mp_settings_scroll);
         if (mode == RunMode::LoadSlots)
             draw_load_slots_overlay(ren, res, scene, project_root, ui_strings, mp_slot_cursor,
                                     ren.width(), ren.height(), scene.ui_scale, save_enabled,
@@ -4013,6 +4670,11 @@ int main(int argc, char** argv) {
                 now_t - prev_frame_t).count();
             if (frame_ms > 0.0) ema_fps = static_cast<float>(ema_fps * 0.9 + (1000.0 / frame_ms) * 0.1);
             prev_frame_t = now_t;
+            // P2: drive the per-frame BGM volume modulation with the real frame
+            // delta (duck / transition sync / fade-out sweep).
+            update_audio_modulation(app.audio(), scene, script,
+                                     static_cast<float>(frame_ms) / 1000.0f,
+                                     !opt.no_audio);
         }
         if (hud_visible) {
             const char* mode_name = "?";

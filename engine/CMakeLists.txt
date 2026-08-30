@@ -54,8 +54,10 @@ add_library(sg_engine STATIC
     src/audio/mf_decoder.cpp
     src/font/font_renderer.cpp
     src/script/script_host.cpp
+    src/script/template_io.cpp
     src/resource/vpk.cpp
     src/persist.cpp
+    src/style.cpp
 )
 
 target_include_directories(sg_engine

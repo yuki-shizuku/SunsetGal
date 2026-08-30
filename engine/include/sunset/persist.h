@@ -30,6 +30,19 @@ struct Settings {
     float font_scale     = 1.0f;  // multiplies the base rasterization size
     int   skip_mode      = 0;    // 0 = skip read-only lines, 1 = skip everything
     std::string lang     = "zh"; // active UI language (see ui_strings.h)
+    bool  fullscreen     = false;// player's last fullscreen choice (remembered across runs)
+    // Player art-effect checkboxes (Settings overlay). These only gate the
+    // cosmetic post-process — they can NEVER change game logic. When ON the
+    // matching effect uses the strength from assets/style.css (or a sensible
+    // default when the file doesn't set it); when OFF the effect is forced to 0.
+    //   vignette/sepia/scanlines default 0.5/0.5/0.35 (from style.css or built-in)
+    //   hue default 15° (mild rotation); grayscale/invert default 1.0 (full)
+    bool  fx_vignette    = false;
+    bool  fx_sepia       = false;
+    bool  fx_scanlines   = false;
+    bool  fx_hue         = false;  // hue-rotate toggle (author CSS wins; else 15°)
+    bool  fx_grayscale   = false;  // grayscale toggle (author CSS wins; else full)
+    bool  fx_invert      = false;  // colour-invert toggle (author CSS wins; else full)
 };
 
 // --- slot file paths / queries ----------------------------------------------

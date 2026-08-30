@@ -16,6 +16,21 @@ struct CallFrame {
     std::vector<int>   resume_choices;       // choice_path_ prefix at call time
 };
 
+// Snapshot of one named character slot, handed to the renderer. `path` is the
+// current (animation-aware) image; the vector is returned sorted by `z` so the
+// runtime draws back-to-front.
+struct CharSpriteView {
+    std::string name;
+    std::string path;     // current image path (animation-aware)
+    float x = 0.06f;      // 0..1 horizontal position (left edge fraction)
+    float y = 0.0f;       // 0..1 vertical raise (0 = bottom-aligned)
+    float h = 0.72f;      // 0..1 height fraction of the screen
+    float scale = 1.0f;
+    float tint_r = 1.0f, tint_g = 1.0f, tint_b = 1.0f, tint_a = 1.0f;
+    int  z = 0;
+    bool visible = false;
+};
+
 // Embedded Python 3.10+ scripting host (Phase 3).
 //
 // Script contract: the entry file must define a generator function `main()`.
@@ -86,6 +101,10 @@ public:
     const std::string& character() const;
     float character_x() const;   // 0..1 fraction of screen width
     float character_h() const;   // 0..1 fraction of screen height
+
+    // ---- Phase 6: multi-character layered scene -------------------------
+    // All visible character slots, sorted by `z` ascending (back-to-front).
+    std::vector<CharSpriteView> characters() const;
     const std::string& speaker() const;
     const std::string& line() const;
 
@@ -105,6 +124,15 @@ public:
     float       bgm_volume() const;       // 0.0..1.0
     float       sfx_volume() const;       // 0.0..1.0
     float       master_volume() const;
+    // P2: BGM fade-out request (sg.bgm_fade()). Returns "out" / "" and clears
+    // the command; bgm_fade_secs() reports the requested duration.
+    std::string pop_bgm_fade_command();
+    float       bgm_fade_secs() const;
+    // P2: BGM crossfade request (sg.bgm_crossfade()). Returns "xfade:/path" / ""
+    // and clears the command; bgm_xfade_secs()/bgm_xfade_vol() report params.
+    std::string pop_bgm_xfade_command();
+    float       bgm_xfade_secs() const;
+    float       bgm_xfade_vol() const;
 
     // Timer-based interaction state.
     double wait_remaining() const;        // seconds left for a "wait" interaction

@@ -200,6 +200,13 @@ Settings load_settings(const fs::path& root) {
     s.font_scale     = json_float_value(j, "font_scale",     s.font_scale);
     s.skip_mode      = json_int_value(j, "skip_mode",       s.skip_mode);
     s.lang          = json_string_value(j, "lang",          s.lang);
+    s.fullscreen    = json_int_value(j, "fullscreen", 0) != 0;
+    s.fx_vignette  = json_int_value(j, "fx_vignette",  0) != 0;
+    s.fx_sepia     = json_int_value(j, "fx_sepia",     0) != 0;
+    s.fx_scanlines = json_int_value(j, "fx_scanlines", 0) != 0;
+    s.fx_hue       = json_int_value(j, "fx_hue",      0) != 0;
+    s.fx_grayscale = json_int_value(j, "fx_grayscale", 0) != 0;
+    s.fx_invert    = json_int_value(j, "fx_invert",   0) != 0;
     if (s.master_volume < 0.0f || s.master_volume > 1.0f) s.master_volume = 1.0f;
     if (s.font_scale    < 0.5f || s.font_scale    > 3.0f) s.font_scale    = 1.0f;
     if (s.skip_mode < 0 || s.skip_mode > 1) s.skip_mode = 0;
@@ -214,6 +221,13 @@ void save_settings(const fs::path& root, const Settings& s) {
     oss << "  \"text_speed\": "    << s.text_speed    << ",\n";
     oss << "  \"font_scale\": "     << s.font_scale     << ",\n";
     oss << "  \"skip_mode\": "      << s.skip_mode      << ",\n";
+    oss << "  \"fullscreen\": "     << (s.fullscreen ? 1 : 0) << ",\n";
+    oss << "  \"fx_vignette\": "  << (s.fx_vignette  ? 1 : 0) << ",\n";
+    oss << "  \"fx_sepia\": "     << (s.fx_sepia     ? 1 : 0) << ",\n";
+    oss << "  \"fx_scanlines\": " << (s.fx_scanlines ? 1 : 0) << ",\n";
+    oss << "  \"fx_hue\": "       << (s.fx_hue       ? 1 : 0) << ",\n";
+    oss << "  \"fx_grayscale\": " << (s.fx_grayscale ? 1 : 0) << ",\n";
+    oss << "  \"fx_invert\": "    << (s.fx_invert    ? 1 : 0) << ",\n";
     oss << "  \"lang\": \""         << json_escape(s.lang) << "\"\n";
     oss << "}\n";
     const fs::path p = root / "save" / "settings.json";

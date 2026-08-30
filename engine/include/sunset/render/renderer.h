@@ -39,6 +39,31 @@ struct NineSlice {
     int bottom = 0;
 };
 
+// Post-process "visual filters" applied to the WHOLE rendered scene as a single
+// cosmetic fullscreen pass. They influence ONLY how the art LOOKS — never game
+// logic (script branches, menu choices, save/load, read-flags, variables,
+// audio, or anything the story depends on). Authors tune the defaults through
+// the `assets/style.css` file; players toggle individual effects in Settings.
+//   1.0f = neutral / no change for every multiplier.
+//   sepia / vignette / scanlines are 0..1 "amount" knobs.
+struct VisualFilters {
+    float brightness = 1.0f;  // 0..2  (multiplier)
+    float contrast   = 1.0f;  // 0..2
+    float saturate   = 1.0f;  // 0..2  (1 = original tones; 0 = grayscale)
+    float sepia      = 0.0f;  // 0..1 amount
+    float vignette   = 0.0f;  // 0..1 amount
+    float scanlines  = 0.0f;  // 0..1 amount
+    float hue        = 0.0f;  // degrees 0..360 (hue rotation; 0 = unchanged)
+    float grayscale  = 0.0f;  // 0..1 amount (extra desaturation on top of saturate)
+    float invert     = 0.0f;  // 0..1 amount (colour inversion)
+    // True when any knob deviates from neutral — i.e. the post pass is needed.
+    bool active() const {
+        return brightness != 1.0f || contrast != 1.0f || saturate != 1.0f ||
+               sepia > 0.0f || vignette > 0.0f || scanlines > 0.0f ||
+               hue != 0.0f || grayscale > 0.0f || invert > 0.0f;
+    }
+};
+
 class Renderer {
 public:
     Renderer();
@@ -125,8 +150,17 @@ public:
     //   negative-> 去饱和，越负越接近灰度（最小 -128 = 纯灰度）
     //   positive-> 加饱和，越正越鲜艳（最大 +127 ≈ 2× 饱和度）
     // Stored as int8_t (-128..127). Applied as a fullscreen post-process.
+    // Kept for backward compatibility — it is a thin wrapper over
+    // set_visual_filters() that only touches the `saturate` member.
     void set_grayscale(int8_t v);
     int8_t grayscale() const;
+
+    // Full visual-filter stack (brightness / contrast / saturate / sepia /
+    // vignette / scanlines). Supersedes set_grayscale(); purely cosmetic. When
+    // nothing is active the scene is presented untouched (no offscreen copy,
+    // no extra pass — zero cost).
+    void set_visual_filters(const VisualFilters& vf);
+    VisualFilters visual_filters() const;
 
     // Attach the font service used by draw_text*(). Called by Application
     // right after init; optional (text drawing is a no-op without it).

@@ -1,0 +1,14 @@
+{
+  "name": "Dawn Trio",
+  "background": "assets/bg/morning.png",
+  "characters": [
+    {"name": "alice",  "path": "assets/char/alice.png",  "x": 0.20, "y": 1.00, "scale": 0.90},
+    {"name": "bob",    "path": "assets/char/bob.png",    "x": 0.50, "y": 1.00, "scale": 0.95},
+    {"name": "carol", "path": "assets/char/carol.png",  "x": 0.80, "y": 1.00, "scale": 0.90}
+  ],
+  "music": [
+    {"path": "assets/bgm/calm.ogg",   "volume": 0.80},
+    {"path": "assets/bgm/battle.ogg", "volume": 0.70},
+    {"path": "assets/bgm/tension.ogg", "volume": 0.90}
+  ]
+}

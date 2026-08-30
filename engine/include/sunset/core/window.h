@@ -22,10 +22,24 @@ public:
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
 
-    bool create(const std::wstring& title, int width, int height);
+    // `fullscreen` opens the window in borderless fullscreen on the primary
+    // monitor (true fullscreen, no title bar / taskbar). The player can toggle
+    // it at runtime with Window::toggle_fullscreen(); see below.
+    bool create(const std::wstring& title, int width, int height,
+                bool fullscreen = false);
     void destroy();
     void show(int nCmdShow = 1);
     void poll_events();
+
+    // ---- Fullscreen (author-config + player F11 toggle) --------------------
+    // Borderless fullscreen: the window is re-styled as a frameless popup that
+    // covers the entire primary monitor at its native resolution, and the
+    // swap chain is resized to match (handled by the host's main loop). Leaving
+    // fullscreen restores the previously-saved windowed style + rect, so the
+    // author's `window.width/height` is honored again.
+    void toggle_fullscreen();        // flip between fullscreen and windowed
+    void set_fullscreen(bool on);    // explicit set (no-op if already in state)
+    bool is_fullscreen() const;      // current state
 
     int  width()  const;
     int  height() const;
@@ -66,6 +80,15 @@ public:
     void on_button_down();   // called from WM_LBUTTONDOWN
     void on_button_up();     // called from WM_LBUTTONUP
 
+    // Mouse wheel (Phase 7+: Settings overlay scroll). WM_MOUSEWHEEL deltas
+    // accumulate as signed notch counts (±1 per message, regardless of the
+    // WHEEL_DELTA magnitude high-res wheels send). consume_wheel() atomically
+    // returns the accumulated count since the last call and resets to 0. The
+    // runtime adds it to the list cursor (whose own clamp keeps the selected
+    // row visible, so the wheel also drives scroll for free).
+    void on_wheel(int notch);
+    int  consume_wheel();
+
     // ---- DPI (Phase D: DPI-adaptive UI) -----------------------------------
     // A logical design size at 96 DPI maps to device pixels through these so
     // the window appears at its intended *physical* size on any monitor. The
@@ -81,6 +104,10 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+
+    // Internal fullscreen transitions (use the saved windowed style/rect).
+    void enter_fullscreen();
+    void exit_fullscreen();
 };
 
 }  // namespace sunset

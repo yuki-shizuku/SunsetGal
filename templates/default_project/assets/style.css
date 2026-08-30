@@ -1,0 +1,34 @@
+/* SunsetGal 美术优化样式表 — cosmetic CSS subset
+ *
+ * 重要：本文件【仅】影响画面观感，绝不参与任何游戏逻辑判定
+ * （剧情分支 / 选项 / 存读档 / 已读标记 / 变量 / 音频 等都与它无关）。
+ * 解析采用“尽力而为”策略：写错的规则只会被跳过并告警，不会让运行时崩溃。
+ *
+ * 背景 + 立绘的整体后处理滤镜（整屏一次性生效）：
+ *   brightness 0..2   亮度倍率（1 = 不变）
+ *   contrast  0..2   对比度（1 = 不变）
+ *   saturate  0..2   饱和度（1 = 原色；0 = 灰度）
+ *   sepia     0..1   棕褐色调强度
+ *   vignette  0..1   暗角强度
+ *   scanlines 0..1   扫描线强度
+ */
+background {
+    filter: brightness(1.05) contrast(1.02) saturate(1.10)
+            sepia(0.0) vignette(0.22) scanlines(0.0);
+}
+
+/* sprites 与 background 同义，可单独为立绘层覆盖滤镜（此处保持与背景一致）。 */
+sprites {
+    filter: saturate(1.10);
+}
+
+/* 对话框配色（全部可选；不写则沿用引擎内置的紫色玻璃质感）。
+ *   color      对话文字颜色
+ *   box-bg     对话框渐变底色（上→下同色）
+ *   box-border 对话框描边辉光色
+ */
+ui.dialogue {
+    color: #f3f0ff;
+    box-bg: #14101e;
+    box-border: #6a3ea8;
+}

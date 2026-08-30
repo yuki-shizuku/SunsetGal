@@ -38,6 +38,11 @@ public:
     void stop(SoundHandle h);
     void set_volume(SoundHandle h, float v);  // 0.0 .. 1.0
 
+    // P2: true while the voice still has queued/playing buffers. Used by the
+    // runtime to detect when a one-shot voice/SFX line has finished so it can
+    // restore a ducked BGM. Looping BGM stays "playing" for its whole life.
+    bool is_playing(SoundHandle h) const;
+
     // Freeze / resume EVERY currently-playing voice at once. Used to pause
     // all audio while the pause menu is open (standard visual-novel
     // behavior) and to resume exactly where it left off when the menu

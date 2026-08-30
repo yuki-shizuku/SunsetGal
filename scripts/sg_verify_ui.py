@@ -14,6 +14,7 @@ Hooks exercised (all self-exiting, so subprocess.run() is safe):
                          (box-filtered 480x270 PNG next to slot_1.json).
     --start-mode save    force-open the save-slot picker (thumbnail grid).
     --start-mode load    force-open the load-slot picker.
+    --start-mode settings force-open the Settings overlay (fullscreen row).
     --pause              force-open the pause overlay.
     --shot out.png --frames N    render N frames, capture, self-exit(0).
 
@@ -259,6 +260,16 @@ def main():
     text, shot = run_scenario("d_pause", ["--pause", "--frames", "90"])
     if text is not None:
         grid_checks("d_pause", text, shot, W, H)
+
+    # ---- f: Settings overlay (fullscreen-variable regression guard) --------
+    # Force-open the Settings overlay via --start-mode settings. When the
+    # author leaves keys.fullscreen bound (default in the demo template) the
+    # 6th (fullscreen) row is present; the frame must render real content with
+    # no broken-archive errors.
+    text, shot = run_scenario("f_settings", ["--start-mode", "settings",
+                                             "--frames", "90"])
+    if text is not None:
+        grid_checks("f_settings", text, shot, W, H)
 
     # ---- e: true crossfade (P2) -- the old background must fade OUT while
     # the new one fades IN (no black flash). The --crossfade hook plays

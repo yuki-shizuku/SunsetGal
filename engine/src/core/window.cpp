@@ -85,6 +85,17 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (self) self->on_mouse_move(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             return 0;
 
+        case WM_MOUSEWHEEL: {
+            // zDelta is a multiple of WHEEL_DELTA (120); high-res / smooth
+            // wheels may send fractional values. Normalize to ±1 per notch
+            // message — the runtime sees a clean notch count, and a fast
+            // wheel burst sums naturally across messages.
+            const int z = GET_WHEEL_DELTA_WPARAM(wp);
+            const int notch = (z > 0) - (z < 0);   // +1 / 0 / -1
+            if (self && notch != 0) self->on_wheel(notch);
+            return 0;
+        }
+
         case WM_DPICHANGED: {
             // `lp` is a pointer to the suggested window RECT for the new DPI
             // (device pixels, frame included). Adopting it keeps the *logical*
@@ -92,10 +103,16 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // then resizes the swap chain and the runtime recomputes ui_scale
             // from the new backbuffer height. At 96 DPI this message never
             // fires, so behavior is unchanged.
+            // While in borderless fullscreen we ignore the suggestion and stay
+            // pinned to the (possibly new) monitor at native resolution.
             RECT* prc = reinterpret_cast<RECT*>(lp);
-            SetWindowPos(hwnd, nullptr, prc->left, prc->top,
-                         prc->right - prc->left, prc->bottom - prc->top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
+            if (self && self->is_fullscreen()) {
+                self->set_fullscreen(true);   // re-pin to the monitor at native res
+            } else if (self) {
+                SetWindowPos(hwnd, nullptr, prc->left, prc->top,
+                             prc->right - prc->left, prc->bottom - prc->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             return 0;
         }
 
@@ -114,17 +131,22 @@ struct Window::Impl {
     int          height = 0;
     bool         should_close = false;
     bool         class_registered = false;
+    // Fullscreen (borderless) state + the windowed style/rect to restore to.
+    bool         fullscreen   = false;
+    LONG         saved_style  = 0;
+    RECT         saved_rect{0, 0, 0, 0};
     std::vector<int>                    key_queue;    // WM_KEYDOWN vk codes
     std::vector<std::pair<int, int>>    click_queue;  // WM_LBUTTONDOWN (x, y)
     int                                 mouse_x = 0;   // last WM_MOUSEMOVE
     int                                 mouse_y = 0;
     bool                                mouse_down = false;  // left button held
+    int                                 wheel_notches = 0;  // signed notches since last consume_wheel()
 };
 
 Window::Window()  = default;
 Window::~Window() { destroy(); }
 
-bool Window::create(const std::wstring& title, int w, int h) {
+bool Window::create(const std::wstring& title, int w, int h, bool fullscreen) {
     impl_ = std::make_unique<Impl>();
     impl_->hinst  = GetModuleHandleW(nullptr);
     impl_->width  = w;
@@ -182,7 +204,11 @@ bool Window::create(const std::wstring& title, int w, int h) {
     // on HiDPI displays. At 96 DPI the window is already correct, so this is a
     // no-op. SetWindowPos triggers WM_SIZE, which updates width()/height() to
     // the device size the renderer will track.
-    {
+    // In fullscreen the window covers the whole monitor at native resolution,
+    // so the DPI-scaling step is skipped and enter_fullscreen() positions it.
+    if (fullscreen) {
+        enter_fullscreen();
+    } else {
         const int dpi = current_dpi(impl_->hwnd);
         if (dpi != USER_DEFAULT_SCREEN_DPI) {
             const int cw = Window::scale_dimension(impl_->width, dpi);
@@ -245,6 +271,55 @@ void Window::set_size(int w, int h) {
     impl_->height = h;
 }
 
+void Window::toggle_fullscreen() {
+    if (!impl_) return;
+    if (impl_->fullscreen) exit_fullscreen();
+    else                   enter_fullscreen();
+}
+
+void Window::set_fullscreen(bool on) {
+    if (!impl_) return;
+    if (on && !impl_->fullscreen)      enter_fullscreen();
+    else if (!on && impl_->fullscreen) exit_fullscreen();
+}
+
+bool Window::is_fullscreen() const {
+    return impl_ && impl_->fullscreen;
+}
+
+// Borderless fullscreen: re-style the window as a frameless popup that covers
+// the entire primary monitor at its native resolution, remembering the
+// windowed style + rect so it can be restored later.
+void Window::enter_fullscreen() {
+    if (!impl_ || !impl_->hwnd) return;
+    impl_->saved_style = GetWindowLongW(impl_->hwnd, GWL_STYLE);
+    GetWindowRect(impl_->hwnd, &impl_->saved_rect);
+    SetWindowLongW(impl_->hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+    HMONITOR mon = MonitorFromWindow(impl_->hwnd, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+        SetWindowPos(impl_->hwnd, HWND_TOP,
+                     mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
+    impl_->fullscreen = true;
+}
+
+// Restore the windowed style + rect saved by enter_fullscreen().
+void Window::exit_fullscreen() {
+    if (!impl_ || !impl_->hwnd) return;
+    SetWindowLongW(impl_->hwnd, GWL_STYLE, impl_->saved_style);
+    SetWindowPos(impl_->hwnd, nullptr,
+                 impl_->saved_rect.left, impl_->saved_rect.top,
+                 impl_->saved_rect.right - impl_->saved_rect.left,
+                 impl_->saved_rect.bottom - impl_->saved_rect.top,
+                 SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    impl_->fullscreen = false;
+}
+
 void Window::on_key(int vk) {
     if (impl_) impl_->key_queue.push_back(vk);
 }
@@ -285,5 +360,12 @@ int Window::mouse_y() const { return impl_ ? impl_->mouse_y : 0; }
 bool Window::is_mouse_down() const { return impl_ ? impl_->mouse_down : false; }
 void Window::on_button_down() { if (impl_) impl_->mouse_down = true; }
 void Window::on_button_up()   { if (impl_) impl_->mouse_down = false; }
+void Window::on_wheel(int notch) { if (impl_) impl_->wheel_notches += notch; }
+int  Window::consume_wheel() {
+    if (!impl_) return 0;
+    const int n = impl_->wheel_notches;
+    impl_->wheel_notches = 0;
+    return n;
+}
 
 }  // namespace sunset

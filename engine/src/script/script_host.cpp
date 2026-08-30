@@ -10,9 +10,11 @@
 // text speed, random utilities.
 
 #include "sunset/script/script_host.h"
+#include "sunset/script/template_io.h"
 
 #include <set>
 #include <map>
+#include <algorithm>
 
 #include <Python.h>
 
@@ -58,6 +60,22 @@ std::string ansi_to_utf8(const std::string& s) {
 
 }  // namespace
 
+// One named character slot. The script drives these via sg.show()/sg.char()
+// etc.; the renderer reads them through ScriptHost::characters() (sorted by z).
+struct CharSprite {
+    std::string path;          // current image (animation-aware)
+    float x = 0.06f, y = 0.0f, h = 0.72f;
+    float scale = 1.0f;
+    float tint_r = 1.0f, tint_g = 1.0f, tint_b = 1.0f, tint_a = 1.0f;
+    int z = 0;
+    std::vector<std::string> frames;   // animation frame image paths
+    float anim_fps = 0.0f;
+    bool anim_loop = true;
+    double anim_t = 0.0;
+    int anim_idx = 0;
+    bool anim_active = false;
+};
+
 struct ScriptHostImpl {
     PyObject* main_gen   = nullptr;  // generator returned by main()
     bool      waiting    = false;
@@ -67,6 +85,7 @@ struct ScriptHostImpl {
 
     // Scene state written by sg.* calls.
     std::string bg, ch;
+    std::map<std::string, CharSprite> chars_;   // Phase 6: named character slots
     float ch_x = 0.06f;
     float ch_h = 0.72f;
     std::string speaker, line;
@@ -84,6 +103,28 @@ struct ScriptHostImpl {
     float       sfx_cmd_vol = 1.0f;
     std::string voice_cmd;     // "play:/path" / ""  (Phase G3: character voice)
     float       master_vol = 1.0f;
+
+    // P2: BGM fade-out request (sg.bgm_fade()). "out" = fade current BGM to
+    // silence over bgm_fade_secs then stop it; "" = no request pending.
+    std::string bgm_fade_cmd;
+    float       bgm_fade_secs = 1.0f;
+
+    // P2: BGM crossfade request (sg.bgm_crossfade()). "xfade:/path" = smoothly
+    // fade the current BGM out while the new path fades in over bgm_xfade_secs;
+    // the runtime keeps the old handle playing during the sweep, then stops it.
+    // When no BGM is playing the runtime falls back to an immediate (no-sweep)
+    // play. "" = no request pending.
+    std::string bgm_xfade_cmd;
+    float       bgm_xfade_secs = 1.0f;
+    float       bgm_xfade_vol  = 1.0f;
+
+    // Phase: scene templates (multi-music / multi-scene / multi-character).
+    // When a template is applied, its music list is remembered so the author
+    // can crossfade between tracks via sg.template_music()/sg.template_next_music().
+    TemplateData  active_template_;
+    std::vector<TemplateMusic> template_music_;
+    int           template_music_idx_ = 0;
+    std::string   active_bgm_path_;   // current BGM path (for save_template capture)
 
     // Timer-based interaction.
     double wait_timer  = 0.0;   // seconds remaining
@@ -193,16 +234,24 @@ PyObject* sg_background(PyObject*, PyObject* args) {
 
 PyObject* sg_show(PyObject*, PyObject* args, PyObject* kw) {
     const char* path = nullptr;
-    double x = 0.06, h = 0.72;
-    static const char* kwlist[] = {"path", "x", "h", nullptr};
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|dd", (char**)kwlist,
-                                     &path, &x, &h)) {
+    double x = 0.06, h = 0.72, scale = 1.0;
+    int z = 0;
+    static const char* kwlist[] = {"path", "x", "h", "scale", "z", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|dddi", (char**)kwlist,
+                                     &path, &x, &h, &scale, &z)) {
         return nullptr;
     }
     if (g_impl) {
-        g_impl->ch  = path ? path : "";
-        g_impl->ch_x = static_cast<float>(x);
-        g_impl->ch_h = static_cast<float>(h);
+        auto& c = g_impl->chars_["main"];
+        c.path = path ? path : "";
+        c.x = static_cast<float>(x);
+        c.y = 0.0f;
+        c.h = static_cast<float>(h);
+        c.scale = static_cast<float>(scale);
+        c.z = z;
+        g_impl->ch = c.path;          // mirror for legacy getters
+        g_impl->ch_x = c.x;
+        g_impl->ch_h = c.h;
     }
     PyErr_Clear();
     Py_RETURN_NONE;
@@ -356,6 +405,7 @@ PyObject* sg_play_bgm(PyObject*, PyObject* args, PyObject* kw) {
     if (g_impl && path) {
         g_impl->bgm_cmd = "play:" + std::string(path);
         g_impl->bgm_cmd_vol = static_cast<float>(vol);
+        g_impl->active_bgm_path_ = path;
     }
     PyErr_Clear();
     Py_RETURN_NONE;
@@ -364,6 +414,192 @@ PyObject* sg_play_bgm(PyObject*, PyObject* args, PyObject* kw) {
 PyObject* sg_stop_bgm(PyObject*, PyObject*) {
     if (g_impl) g_impl->bgm_cmd = "stop";
     PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// P2: sg.bgm_fade(secs=1.0) — smoothly fade the currently-playing BGM to
+// silence over `secs`, then stop and release it. The runtime owns the actual
+// volume sweep + stop (so it can keep BGM ducking / transition sync correct).
+PyObject* sg_bgm_fade(PyObject*, PyObject* args, PyObject* kw) {
+    double secs = 1.0;
+    static const char* kwlist[] = {"secs", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|d", (char**)kwlist, &secs)) {
+        return nullptr;
+    }
+    if (g_impl) {
+        g_impl->bgm_fade_cmd = "out";
+        g_impl->bgm_fade_secs = static_cast<float>(secs);
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// P2: sg.bgm_fade_out(secs=1.0) — explicit alias for sg.bgm_fade().
+PyObject* sg_bgm_fade_out(PyObject*, PyObject* args, PyObject* kw) {
+    double secs = 1.0;
+    static const char* kwlist[] = {"secs", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|d", (char**)kwlist, &secs)) {
+        return nullptr;
+    }
+    if (g_impl) {
+        g_impl->bgm_fade_cmd = "out";
+        g_impl->bgm_fade_secs = static_cast<float>(secs);
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// P2: sg.bgm_crossfade(path, *, secs=1.0, volume=1.0) — crossfade to a new BGM.
+// The runtime fades the current BGM out while the new one fades in (no hard
+// cut). When no BGM is currently playing it behaves like an immediate play.
+PyObject* sg_bgm_crossfade(PyObject*, PyObject* args, PyObject* kw) {
+    const char* path = nullptr;
+    double secs = 1.0;
+    double vol = 1.0;
+    static const char* kwlist[] = {"path", "secs", "volume", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|dd", (char**)kwlist,
+                                     &path, &secs, &vol)) {
+        return nullptr;
+    }
+    if (g_impl && path) {
+        g_impl->bgm_xfade_cmd = "xfade:" + std::string(path);
+        g_impl->bgm_xfade_secs = static_cast<float>(secs);
+        g_impl->bgm_xfade_vol  = static_cast<float>(vol);
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// ---------------------------------------------------------------------------
+// Phase: scene templates — apply_template / template_music / template_next_music
+// / save_template. Multi-music, multi-scene, multi-character snapshots.
+// ---------------------------------------------------------------------------
+
+// Push a crossfade to the given BGM track (reuses the existing xfade channel).
+static void push_template_bgm(const std::string& path, float vol) {
+    if (!g_impl || path.empty()) return;
+    g_impl->bgm_xfade_cmd = "xfade:" + path;
+    g_impl->bgm_xfade_secs = 1.0f;
+    g_impl->bgm_xfade_vol  = vol;
+    g_impl->active_bgm_path_ = path;
+}
+
+PyObject* sg_apply_template(PyObject*, PyObject* args, PyObject* kw) {
+    const char* path = nullptr;
+    const char* fmt = "auto";
+    static const char* kwlist[] = {"path", "fmt", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|s", (char**)kwlist, &path, &fmt)) {
+        return nullptr;
+    }
+    if (!g_impl || !path) Py_RETURN_NONE;
+
+    auto bytes = read_file_bytes(path);
+    if (bytes.empty()) {
+        spdlog::warn("[Template] apply_template: cannot read '{}'", path);
+        Py_RETURN_NONE;
+    }
+
+    TemplateFormat f = parse_format_name(fmt);
+    if (f == TemplateFormat::Auto)
+        f = detect_template_format(path, bytes);
+    if (f == TemplateFormat::Encrypted) {
+        bytes = template_decrypt(bytes);
+        f = TemplateFormat::Binary;  // inner payload is always the binary blob
+    }
+
+    TemplateData tpl = parse_template(bytes, f);
+    g_impl->active_template_ = tpl;
+    g_impl->template_music_ = tpl.music;
+    g_impl->template_music_idx_ = 0;
+
+    // Apply background + characters (runtime consumes Impl::bg / chars_ each frame).
+    g_impl->bg = tpl.background;
+    g_impl->chars_.clear();
+    for (const auto& c : tpl.characters) {
+        auto& s = g_impl->chars_[c.name];
+        s.path = c.path;  // sprite image comes from the template
+        s.x = c.x;
+        s.y = c.y;
+        s.scale = c.scale;
+    }
+
+    // Apply first BGM track (crossfade from any current BGM).
+    if (!tpl.music.empty()) push_template_bgm(tpl.music[0].path, tpl.music[0].volume);
+
+    spdlog::info("[Template] applied '{}': bg='{}', {} chars, {} music tracks",
+                 tpl.name, tpl.background, tpl.characters.size(), tpl.music.size());
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_template_music(PyObject*, PyObject* args, PyObject* kw) {
+    int index = 0;
+    static const char* kwlist[] = {"index", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|i", (char**)kwlist, &index)) {
+        return nullptr;
+    }
+    if (g_impl && !g_impl->template_music_.empty()) {
+        const int n = static_cast<int>(g_impl->template_music_.size());
+        if (index < 0) index = 0;
+        if (index >= n) index = n - 1;
+        g_impl->template_music_idx_ = index;
+        const auto& m = g_impl->template_music_[index];
+        push_template_bgm(m.path, m.volume);
+        spdlog::info("[Template] music[{}] = '{}'", index, m.path);
+    }
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_template_next_music(PyObject*, PyObject*) {
+    if (g_impl && !g_impl->template_music_.empty()) {
+        const int n = static_cast<int>(g_impl->template_music_.size());
+        int idx = (g_impl->template_music_idx_ + 1) % n;
+        g_impl->template_music_idx_ = idx;
+        const auto& m = g_impl->template_music_[idx];
+        push_template_bgm(m.path, m.volume);
+        spdlog::info("[Template] next music[{}] = '{}'", idx, m.path);
+    }
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_save_template(PyObject*, PyObject* args, PyObject* kw) {
+    const char* path = nullptr;
+    const char* fmt = "json";
+    const char* name = nullptr;
+    static const char* kwlist[] = {"path", "fmt", "name", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|ss", (char**)kwlist, &path, &fmt, &name)) {
+        return nullptr;
+    }
+    if (!g_impl || !path) Py_RETURN_NONE;
+
+    TemplateData tpl;
+    tpl.name = name ? std::string(name) : g_impl->active_template_.name;
+    if (tpl.name.empty()) tpl.name = "snapshot";
+    tpl.background = g_impl->bg;
+    for (const auto& kv : g_impl->chars_) {
+        if (kv.second.path.empty()) continue;  // skip empty slots
+        TemplateChar c;
+        c.name = kv.first;
+        c.x = kv.second.x;
+        c.y = kv.second.y;
+        c.scale = kv.second.scale;
+        tpl.characters.push_back(c);
+    }
+    // Keep the active template's music list if one was applied; otherwise capture
+    // the single currently-playing track.
+    tpl.music = g_impl->template_music_;
+    if (tpl.music.empty() && !g_impl->active_bgm_path_.empty())
+        tpl.music.push_back({g_impl->active_bgm_path_, 1.0f});
+
+    TemplateFormat f = parse_format_name(fmt);
+    if (f == TemplateFormat::Auto) f = TemplateFormat::Json;  // default for save
+    auto plain = serialize_template(tpl, f);
+    if (f == TemplateFormat::Encrypted) plain = template_encrypt(plain);
+
+    if (write_file_bytes(path, plain))
+        spdlog::info("[Template] saved '{}' ({} chars, {} music) -> {}",
+                     tpl.name, tpl.characters.size(), tpl.music.size(), path);
+    else
+        spdlog::warn("[Template] save_template failed: '{}'", path);
     Py_RETURN_NONE;
 }
 
@@ -412,13 +648,172 @@ PyObject* sg_stop_audio(PyObject*, PyObject*) {
     Py_RETURN_NONE;
 }
 
-// ---- Character / scene ----------------------------------------------------
+// ---- Character / scene (Phase 6: multi-character) -----------------------
 
-PyObject* sg_hide(PyObject*, PyObject*) {
+PyObject* sg_hide(PyObject*, PyObject* args) {
+    const char* name = nullptr;
+    if (!PyArg_ParseTuple(args, "|s", &name)) return nullptr;
     if (g_impl) {
-        g_impl->ch.clear();
-        g_impl->ch_x = 0.06f;
-        g_impl->ch_h = 0.72f;
+        std::string n = (name && *name) ? name : "main";
+        g_impl->chars_.erase(n);
+        if (n == "main") g_impl->ch.clear();
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// Show / update a named character slot (multi-character scenes). If `path` is
+// omitted the slot is only repositioned (a no-op if it does not yet exist).
+PyObject* sg_char(PyObject*, PyObject* args, PyObject* kw) {
+    const char* name = nullptr;
+    const char* path = nullptr;
+    if (!PyArg_ParseTuple(args, "s|s", &name, &path)) return nullptr;
+    if (g_impl) {
+        bool slot_exists = g_impl->chars_.count(name) > 0;
+        // Documented contract: a path-less call only repositions an existing
+        // slot; calling it on a non-existent slot is a no-op.
+        if (!path && !slot_exists) {
+            PyErr_Clear();
+            Py_RETURN_NONE;
+        }
+        auto& c = g_impl->chars_[name];
+        if (path && *path) c.path = path;
+        // Only overwrite position fields explicitly supplied as keywords
+        // (presence in kw == intent to change). Missing fields keep their
+        // current value (or the CharSprite default for a brand-new slot).
+        auto getf = [&](const char* k, float& out) {
+            PyObject* v = (kw && PyDict_Check(kw)) ? PyDict_GetItemString(kw, k) : nullptr;
+            if (!v) return;
+            if (PyFloat_Check(v)) out = static_cast<float>(PyFloat_AsDouble(v));
+            else if (PyLong_Check(v)) out = static_cast<float>(PyLong_AsLong(v));
+        };
+        getf("x", c.x);
+        getf("y", c.y);
+        getf("h", c.h);
+        getf("scale", c.scale);
+        PyObject* zv = (kw && PyDict_Check(kw)) ? PyDict_GetItemString(kw, "z") : nullptr;
+        if (zv && PyLong_Check(zv)) c.z = static_cast<int>(PyLong_AsLong(zv));
+        if (std::string(name) == "main") {   // mirror for legacy getters
+            g_impl->ch = c.path;
+            g_impl->ch_x = c.x;
+            g_impl->ch_h = c.h;
+        }
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_clear_characters(PyObject*, PyObject*) {
+    if (g_impl) { g_impl->chars_.clear(); g_impl->ch.clear(); }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// Reposition an existing slot; only the fields actually passed are changed.
+PyObject* sg_move_character(PyObject*, PyObject* args, PyObject* kw) {
+    const char* name = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
+    if (g_impl) {
+        auto it = g_impl->chars_.find(name);
+        if (it != g_impl->chars_.end() && kw) {
+            auto& c = it->second;
+            auto getf = [&](const char* k, float& out) {
+                PyObject* v = PyDict_GetItemString(kw, k);
+                if (!v) return;
+                if (PyFloat_Check(v)) out = static_cast<float>(PyFloat_AsDouble(v));
+                else if (PyLong_Check(v)) out = static_cast<float>(PyLong_AsLong(v));
+            };
+            if (PyDict_GetItemString(kw, "x")) getf("x", c.x);
+            if (PyDict_GetItemString(kw, "y")) getf("y", c.y);
+            if (PyDict_GetItemString(kw, "h")) getf("h", c.h);
+            if (PyDict_GetItemString(kw, "scale")) getf("scale", c.scale);
+            PyObject* zv = PyDict_GetItemString(kw, "z");
+            if (zv && PyLong_Check(zv)) c.z = static_cast<int>(PyLong_AsLong(zv));
+            if (std::string(name) == "main") { g_impl->ch_x = c.x; g_impl->ch_h = c.h; }
+        }
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// Swap the image of an existing slot (expression change).
+PyObject* sg_set_expression(PyObject*, PyObject* args) {
+    const char* name = nullptr, *path = nullptr;
+    if (!PyArg_ParseTuple(args, "ss", &name, &path)) return nullptr;
+    if (g_impl) {
+        auto it = g_impl->chars_.find(name);
+        if (it != g_impl->chars_.end()) {
+            it->second.path = path ? path : "";
+            if (std::string(name) == "main") g_impl->ch = it->second.path;
+        }
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// Per-slot tint (0..1 RGBA). Passing all four resets to white.
+PyObject* sg_set_tint(PyObject*, PyObject* args, PyObject* kw) {
+    const char* name = nullptr;
+    double r = 1.0, g = 1.0, b = 1.0, a = 1.0;
+    static const char* kwlist[] = {"name", "r", "g", "b", "a", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|dddd", (char**)kwlist,
+                                     &name, &r, &g, &b, &a)) {
+        return nullptr;
+    }
+    if (g_impl) {
+        auto it = g_impl->chars_.find(name);
+        if (it != g_impl->chars_.end()) {
+            it->second.tint_r = static_cast<float>(r);
+            it->second.tint_g = static_cast<float>(g);
+            it->second.tint_b = static_cast<float>(b);
+            it->second.tint_a = static_cast<float>(a);
+        }
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// Loop a list of image paths as a frame animation on a slot.
+PyObject* sg_anim(PyObject*, PyObject* args, PyObject* kw) {
+    const char* name = nullptr;
+    PyObject* frames = nullptr;
+    double fps = 8.0;
+    int loop = 1;
+    static const char* kwlist[] = {"name", "frames", "fps", "loop", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sO|di", (char**)kwlist,
+                                     &name, &frames, &fps, &loop)) {
+        return nullptr;
+    }
+    if (g_impl && PyList_Check(frames)) {
+        auto it = g_impl->chars_.find(name);
+        if (it != g_impl->chars_.end()) {
+            auto& c = it->second;
+            c.frames.clear();
+            for (Py_ssize_t i = 0; i < PyList_Size(frames); ++i) {
+                PyObject* o = PyList_GetItem(frames, i);
+                if (PyUnicode_Check(o)) c.frames.push_back(PyUnicode_AsUTF8(o));
+            }
+            c.anim_fps = static_cast<float>(fps);
+            c.anim_loop = (loop != 0);
+            c.anim_t = 0.0;
+            c.anim_idx = 0;
+            c.anim_active = (c.frames.size() > 1);
+            if (!c.frames.empty()) c.path = c.frames.front();
+        }
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_stop_anim(PyObject*, PyObject* args) {
+    const char* name = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
+    if (g_impl) {
+        auto it = g_impl->chars_.find(name);
+        if (it != g_impl->chars_.end()) {
+            it->second.anim_active = false;
+            it->second.frames.clear();
+        }
     }
     PyErr_Clear();
     Py_RETURN_NONE;
@@ -573,10 +968,13 @@ PyObject* sg_set_character_pos(PyObject*, PyObject* args) {
     double x = 0.0, y = 0.0, h = 0.72;
     if (!PyArg_ParseTuple(args, "ddd", &x, &y, &h)) return nullptr;
     if (g_impl) {
+        auto& c = g_impl->chars_["main"];
+        c.x = static_cast<float>((std::max)(0.0, (std::min)(1.0, x)));
+        c.y = static_cast<float>((std::max)(0.0, (std::min)(1.0, y)));
+        c.h = static_cast<float>((std::max)(0.01, (std::min)(1.0, h)));
         g_impl->char_override = true;
-        g_impl->char_ox = static_cast<float>((std::max)(0.0, (std::min)(1.0, x)));
-        g_impl->char_oy = static_cast<float>((std::max)(0.0, (std::min)(1.0, y)));
-        g_impl->char_oh = static_cast<float>((std::max)(0.01, (std::min)(1.0, h)));
+        g_impl->char_ox = c.x; g_impl->char_oy = c.y; g_impl->char_oh = c.h;
+        g_impl->ch_x = c.x; g_impl->ch_h = c.h;
     }
     PyErr_Clear();
     Py_RETURN_NONE;
@@ -599,7 +997,7 @@ PyMethodDef sg_methods[] = {
     {"background",    sg_background,    METH_VARARGS,
      "Set the background image path."},
     {"show",          (PyCFunction)sg_show, METH_VARARGS | METH_KEYWORDS,
-     "Show a character sprite (path, x=0.06, h=0.72)."},
+     "Show a character sprite on the 'main' slot (path, x=0.06, h=0.72, scale=1.0, z=0)."},
     {"say",           sg_say,           METH_VARARGS,
      "Dialogue line; yield this value."},
     {"menu",          (PyCFunction)sg_menu, METH_VARARGS | METH_KEYWORDS,
@@ -632,8 +1030,24 @@ PyMethodDef sg_methods[] = {
      "Play background music (path, volume=1.0, loop=True)."},
     {"stop_bgm",      sg_stop_bgm,      METH_NOARGS,
      "Stop background music."},
+    {"bgm_fade",      (PyCFunction)sg_bgm_fade, METH_VARARGS | METH_KEYWORDS,
+     "Fade the current BGM to silence over secs (default 1.0) then stop it."},
+    {"bgm_fade_out",  (PyCFunction)sg_bgm_fade_out, METH_VARARGS | METH_KEYWORDS,
+     "Alias for bgm_fade(): fade the current BGM to silence over secs then stop it."},
+    {"bgm_crossfade", (PyCFunction)sg_bgm_crossfade, METH_VARARGS | METH_KEYWORDS,
+     "Crossfade to a new BGM (path, secs=1.0, volume=1.0): old BGM fades out while the new one fades in."},
     {"play_sfx",      (PyCFunction)sg_play_sfx,  METH_VARARGS | METH_KEYWORDS,
      "Play a sound effect (path, volume=1.0)."},
+
+    // Phase: scene templates (multi-music / multi-scene / multi-character)
+    {"apply_template",     (PyCFunction)sg_apply_template, METH_VARARGS | METH_KEYWORDS,
+     "Apply a scene template (path, fmt='auto'): set background + show characters + crossfade to its first BGM track. Supports json/txt/cfg/binary/encrypted."},
+    {"template_music",     (PyCFunction)sg_template_music, METH_VARARGS | METH_KEYWORDS,
+     "Crossfade to music[index] of the active template (index=0)."},
+    {"template_next_music", sg_template_next_music, METH_NOARGS,
+     "Crossfade to the next track in the active template's music list (wraps around)."},
+    {"save_template",      (PyCFunction)sg_save_template, METH_VARARGS | METH_KEYWORDS,
+     "Save the current scene as a template (path, fmt='json', name=None). Formats: json/txt/cfg/binary/encrypted."},
     {"voice",         sg_voice,         METH_VARARGS,
      "Play a character voice line (path); one-shot voice channel."},
     {"play_voice",    sg_voice,         METH_VARARGS,
@@ -643,9 +1057,23 @@ PyMethodDef sg_methods[] = {
     {"stop_audio",    sg_stop_audio,    METH_NOARGS,
      "Stop all audio."},
 
-    // Phase 6: character / scene
-    {"hide",          sg_hide,          METH_NOARGS,
-     "Hide the character sprite."},
+    // Phase 6: character / scene (multi-character)
+    {"char",          (PyCFunction)sg_char, METH_VARARGS | METH_KEYWORDS,
+     "Show/update a named character slot (name, path=None, x=0.06, y=0.0, h=0.72, scale=1.0, z=0)."},
+    {"hide",          sg_hide,          METH_VARARGS,
+     "Hide a character slot (name='main')."},
+    {"clear_characters", sg_clear_characters, METH_NOARGS,
+     "Remove all character slots."},
+    {"move_character",(PyCFunction)sg_move_character, METH_VARARGS | METH_KEYWORDS,
+     "Reposition an existing slot by name (kwargs: x, y, h, scale, z)."},
+    {"set_expression", sg_set_expression, METH_VARARGS,
+     "Swap a slot's image (name, path) — expression change."},
+    {"set_tint",      (PyCFunction)sg_set_tint, METH_VARARGS | METH_KEYWORDS,
+     "Per-slot tint (name, r=1, g=1, b=1, a=1)."},
+    {"anim",          (PyCFunction)sg_anim, METH_VARARGS | METH_KEYWORDS,
+     "Play frames[name, [paths], fps=8, loop=True] as a frame animation."},
+    {"stop_anim",     sg_stop_anim,     METH_VARARGS,
+     "Stop a slot's frame animation."},
 
     // Phase 6: timing (yield-based)
     {"wait",          sg_wait,          METH_VARARGS,
@@ -1088,6 +1516,7 @@ void reset_script_state(ScriptHostImpl& d) {
     d.last_err.clear();
     d.line.clear();
     d.menu_flag = false;
+    d.chars_.clear();   // Phase 6: drop all character slots on a fresh load
     d.step_index_ = 0;
     d.choice_path_.clear();
     d.jump_target_.clear();
@@ -1104,6 +1533,15 @@ void reset_script_state(ScriptHostImpl& d) {
     d.bgm_cmd.clear();
     d.sfx_cmd.clear();
     d.voice_cmd.clear();
+    d.bgm_fade_cmd.clear();
+    d.bgm_fade_secs = 1.0f;
+    d.bgm_xfade_cmd.clear();
+    d.bgm_xfade_secs = 1.0f;
+    d.bgm_xfade_vol = 1.0f;
+    d.active_template_ = TemplateData{};
+    d.template_music_.clear();
+    d.template_music_idx_ = 0;
+    d.active_bgm_path_.clear();
     d.wait_timer = 0.0;
     d.wait_flag = false;
     d.fade_active = false;
@@ -1301,6 +1739,20 @@ void ScriptHost::tick(double dt_seconds) {
     if (!impl_ || !impl_->main_gen || impl_->finished) return;
     auto& d = *impl_;
 
+    // Phase 6: advance character sprite frame animations every tick so idle
+    // animations keep playing during dialogue. Paused mode skips tick(), so
+    // animations freeze naturally.
+    for (auto& kv : d.chars_) {
+        auto& c = kv.second;
+        if (c.anim_active && c.frames.size() > 1 && c.anim_fps > 0.0f) {
+            c.anim_t += dt_seconds;
+            int idx = static_cast<int>(c.anim_t * c.anim_fps);
+            if (c.anim_loop) idx %= static_cast<int>(c.frames.size());
+            else idx = (std::min)(idx, static_cast<int>(c.frames.size()) - 1);
+            if (idx != c.anim_idx) { c.anim_idx = idx; c.path = c.frames[idx]; }
+        }
+    }
+
     // If waiting on a timer-based interaction, update it.
     if (d.waiting && d.wait_flag) {
         d.wait_timer -= dt_seconds;
@@ -1415,11 +1867,47 @@ const std::string& ScriptHost::background() const {
 
 const std::string& ScriptHost::character() const {
     static const std::string empty;
-    return impl_ ? impl_->ch : empty;
+    if (!impl_) return empty;
+    auto it = impl_->chars_.find("main");
+    return it != impl_->chars_.end() ? it->second.path : empty;
 }
 
-float ScriptHost::character_x() const { return impl_ ? impl_->ch_x : 0.06f; }
-float ScriptHost::character_h() const { return impl_ ? impl_->ch_h : 0.72f; }
+float ScriptHost::character_x() const {
+    if (impl_) {
+        auto it = impl_->chars_.find("main");
+        if (it != impl_->chars_.end()) return it->second.x;
+    }
+    return 0.06f;
+}
+float ScriptHost::character_h() const {
+    if (impl_) {
+        auto it = impl_->chars_.find("main");
+        if (it != impl_->chars_.end()) return it->second.h;
+    }
+    return 0.72f;
+}
+
+std::vector<CharSpriteView> ScriptHost::characters() const {
+    std::vector<CharSpriteView> out;
+    if (!impl_) return out;
+    out.reserve(impl_->chars_.size());
+    for (const auto& kv : impl_->chars_) {
+        const auto& c = kv.second;
+        if (c.path.empty()) continue;   // skip empty slots
+        CharSpriteView v;
+        v.name = kv.first;
+        v.path = c.path;
+        v.x = c.x; v.y = c.y; v.h = c.h; v.scale = c.scale;
+        v.tint_r = c.tint_r; v.tint_g = c.tint_g; v.tint_b = c.tint_b; v.tint_a = c.tint_a;
+        v.z = c.z;
+        v.visible = true;
+        out.push_back(v);
+    }
+    std::sort(out.begin(), out.end(), [](const CharSpriteView& a, const CharSpriteView& b) {
+        return a.z < b.z;
+    });
+    return out;
+}
 
 const std::string& ScriptHost::speaker() const {
     static const std::string empty;
@@ -1470,6 +1958,32 @@ std::string ScriptHost::pop_voice_command() {
     std::string cmd = impl_->voice_cmd;
     impl_->voice_cmd.clear();
     return cmd;
+}
+
+std::string ScriptHost::pop_bgm_fade_command() {
+    if (!impl_) return {};
+    std::string cmd = impl_->bgm_fade_cmd;
+    impl_->bgm_fade_cmd.clear();
+    return cmd;
+}
+
+float ScriptHost::bgm_fade_secs() const {
+    return impl_ ? impl_->bgm_fade_secs : 1.0f;
+}
+
+std::string ScriptHost::pop_bgm_xfade_command() {
+    if (!impl_) return {};
+    std::string cmd = impl_->bgm_xfade_cmd;
+    impl_->bgm_xfade_cmd.clear();
+    return cmd;
+}
+
+float ScriptHost::bgm_xfade_secs() const {
+    return impl_ ? impl_->bgm_xfade_secs : 1.0f;
+}
+
+float ScriptHost::bgm_xfade_vol() const {
+    return impl_ ? impl_->bgm_xfade_vol : 1.0f;
 }
 
 float ScriptHost::bgm_volume() const {
@@ -1599,19 +2113,31 @@ int ScriptHost::window_width()  const { return impl_ ? impl_->window_w : 1280; }
 int ScriptHost::window_height() const { return impl_ ? impl_->window_h : 720; }
 
 bool ScriptHost::char_pos_active() const {
-    return impl_ ? impl_->char_override : false;
+    return impl_ ? impl_->chars_.count("main") > 0 : false;
 }
 
 float ScriptHost::char_pos_x() const {
-    return impl_ ? impl_->char_ox : 0.0f;
+    if (impl_) {
+        auto it = impl_->chars_.find("main");
+        if (it != impl_->chars_.end()) return it->second.x;
+    }
+    return 0.0f;
 }
 
 float ScriptHost::char_pos_y() const {
-    return impl_ ? impl_->char_oy : 0.0f;
+    if (impl_) {
+        auto it = impl_->chars_.find("main");
+        if (it != impl_->chars_.end()) return it->second.y;
+    }
+    return 0.0f;
 }
 
 float ScriptHost::char_pos_h() const {
-    return impl_ ? impl_->char_oh : 0.72f;
+    if (impl_) {
+        auto it = impl_->chars_.find("main");
+        if (it != impl_->chars_.end()) return it->second.h;
+    }
+    return 0.72f;
 }
 
 // ---- Phase 10: save / load (replay-based) ----------------------------------

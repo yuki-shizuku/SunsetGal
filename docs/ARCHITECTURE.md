@@ -31,7 +31,7 @@
 | `render`   | DX12 device, swap chain, descriptor ring pool, draw list      | 2     |
 | `font`     | DirectWrite + grayscale alpha atlas (SDF deferred)            | 2     |
 | `ui`       | 9-slice widgets, dialogue box, menu, configurable title screen | 2+    |
-| `script`   | Embedded Python 3.10, `sg` module (`log/background/show/say/menu/end`), generator coroutines, replay-based save/load | 3+    |
+| `script`   | Embedded Python 3.10, `sg` module (`log/background/show/char/hide/set_expression/anim/set_tint/say/menu/end`), generator coroutines, replay-based save/load, label/jump/call/ret flow control | 3+    |
 | `audio`    | XAudio2 + RIFF/WAVE decode (streamed codecs deferred)           | 4     |
 | `resource` | `.vpk` archive (encrypted), asset mount point                 | 4     |
 | `cli`      | `sunset-gal` toolchain: make / build / run / version / help     | 1+    |
@@ -126,10 +126,13 @@
 ### Phase 5 — Tooling, tests & robustness (2026-08-27 → 2026-08-28, complete)
 
 - ✅ Catch2 unit-test suite (`tests/cpp/`, FetchContent Catch2 v3.7.1, `enable_testing` +
-  ctest). Headless (no GPU/audio): **17 test cases / 163 assertions** — vpk write/read
+  ctest). Headless (no GPU/audio): **73 test cases / 717 assertions** — vpk write/read
   round-trip (incl. empty payload), corrupt-header rejection, loose-file mode,
   UI hit-testing geometry shared with the runtime via `runtime/src/ui_geometry.h`,
-  and **script replay save/load** via `tests/cpp/test_script_replay.cpp`.
+  **script replay save/load** via `tests/cpp/test_script_replay.cpp`, save/load
+  management (`[mgmt]`), transition crossfade (`[xfade]`), and the layered
+  character-slot state machine. (Note: a handful of `TEST_CASE`s are tagged
+  `[.]` and hidden from the default run; `717/73` is the default `sg_tests.exe` count.)
   - Note: `Catch2WithMain` compiles its `main()` as `wmain` under UNICODE, so the
     suite provides its own `main()` in `test_main.cpp`; `/utf-8` on test sources
     avoids C4819 on the GBK console.
@@ -182,6 +185,28 @@
   - F5 quick-save writes to slot 1.
 - ✅ Settings overlay: ↑/↓ select, ←/→ adjust, Esc/Enter save & return.
 - ✅ Load-slots overlay: ↑/↓ select, Enter load, Esc back.
+
+### Multi-character layered scenes (Phase 6, 2026-08-29)
+
+- ✅ Named character slots replace the single-sprite model. `ScriptHostImpl`
+  keeps `std::map<std::string, CharSprite> chars_` keyed by slot name; `sg.show`
+  is now a thin wrapper that writes slot `"main"` (legacy scripts unaffected).
+- ✅ Slot API (all immediate, no `yield`): `sg.char(name, path, x, y, h, scale, z)`
+  upserts a slot; `sg.hide(name)` erases it; `sg.clear_characters()` clears all;
+  `sg.move_character(name, **kwargs)` patches x/y/h/scale/z; `sg.set_expression(name, path)`
+  swaps the sprite; `sg.set_tint(name, r, g, b, a)` sets the tint; `sg.anim(name, frames, fps, loop)`
+  starts frame animation; `sg.stop_anim(name)` stops it.
+- ✅ `CharSprite` carries `path / x / y / h / scale / tint_* / z / frames / anim_fps /
+  anim_loop / anim_t / anim_idx / anim_active`. `ScriptHost::tick(dt)` advances
+  `anim_t` for active slots and rewrites `path` to the current frame — so
+  animation **freezes on pause** (no `tick` while paused) and replays
+  deterministically.
+- ✅ `characters()` returns visible, non-empty slots **sorted by `z` ascending**
+  (back-to-front). The runtime (`runtime/src/main.cpp`) draws each through a
+  per-slot texture cache `char_tex_` / `last_char_path_` and applies the slot tint
+  via `draw_texture(tex, x, y, w, h, Color::rgba(...))`. `s.last_ch` is taken from
+  the lowest-`z` visible slot for save/load + HUD compatibility.
+- ✅ `reset_script_state()` clears `chars_` so a fresh script start has no stale slots.
 
 ### Self-contained Python distribution (Phase 11)
 

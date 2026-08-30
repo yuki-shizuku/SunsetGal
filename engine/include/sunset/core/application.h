@@ -17,6 +17,7 @@ struct ApplicationConfig {
     int          width   = 1280;
     int          height  = 720;
     bool         vsync   = true;
+    bool         fullscreen = false;  // open in borderless fullscreen (author-config)
     std::string  scriptPath;     // entry Python script (e.g. "script/main.py")
     std::string  archivePath;    // optional .vpk/.rpa archive; empty = loose files
     std::string  projectRoot;    // project working directory

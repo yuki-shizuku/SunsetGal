@@ -97,17 +97,29 @@ float4 ps_sdf(VSOut i) : SV_Target {
 }
 )";
 
-// Saturation (signed-byte "grayscale") post-process: a fullscreen-triangle
-// pass that samples the offscreen scene and remaps its saturation.
-//   gSat = 1 -> original tones
-//   gSat = 0 -> fully gray (luminance only)
-//   gSat > 1 -> more vivid (extrapolated beyond the original)
+// Visual-filters post-process: a fullscreen-triangle pass that samples the
+// offscreen scene and applies a small, PURELY COSMETIC stack
+// (brightness / contrast / saturation / sepia / vignette / scanlines). It must
+// never affect game logic — only how the art looks. When every knob is neutral
+// the runtime skips this pass entirely (see begin_frame / end_frame gates).
 // No vertex buffer needed — positions come from SV_VertexID; the UV is flipped
 // so the captured image keeps the correct orientation.
 const char* kPostShaderSource = R"(
 Texture2D    gTex : register(t0);
 SamplerState gSam : register(s0);
-cbuffer PostCB : register(b0) { float gSat; float gPad0; float gPad1; float gPad2; };
+cbuffer PostCB : register(b0) {
+    float gBrightness;
+    float gContrast;
+    float gSaturate;
+    float gSepia;
+    float gVignette;
+    float gScanlines;
+    float gHue;       // hue rotation in degrees (0 = no change)
+    float gGrayscale; // extra desaturation amount 0..1
+    float gInvert;    // colour-inversion amount 0..1
+    float gResX;
+    float gResY;
+};
 
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -121,11 +133,58 @@ VSOut vs_post(uint vid : SV_VertexID) {
     return o;
 }
 
+// Hue rotation about the (1,1,1) luminance axis (Rodrigues' formula). deg == 0
+// returns the colour unchanged. Pure colour grade — no luminance change.
+float3 hue_rotate(float3 col, float deg) {
+    if (deg == 0.0f) return col;
+    const float3 k = float3(0.57735026f, 0.57735026f, 0.57735026f); // 1/sqrt(3)
+    float c = cos(radians(deg));
+    float s = sin(radians(deg));
+    return col * c + cross(k, col) * s + k * dot(k, col) * (1.0f - c);
+}
+
 float4 ps_post(VSOut i) : SV_Target {
     float4 c = gTex.Sample(gSam, i.uv);
-    float l = dot(c.rgb, float3(0.299f, 0.587f, 0.114f));
-    float3 rgb = lerp(float3(l, l, l), c.rgb, gSat);
-    return float4(rgb, c.a);
+    float3 rgb = c.rgb * gBrightness;
+    // Contrast around mid-grey.
+    rgb = (rgb - 0.5f) * gContrast + 0.5f;
+    // Saturation (luminance-preserving lerp).
+    float l = dot(rgb, float3(0.299f, 0.587f, 0.114f));
+    rgb = lerp(float3(l, l, l), rgb, gSaturate);
+    // Hue rotation (colour grade, about the luminance axis).
+    rgb = hue_rotate(rgb, gHue);
+    // Sepia tone (classic matrix), blended by amount.
+    if (gSepia > 0.0f) {
+        float3 sep = float3(
+            dot(rgb, float3(0.393f, 0.769f, 0.189f)),
+            dot(rgb, float3(0.349f, 0.686f, 0.168f)),
+            dot(rgb, float3(0.272f, 0.534f, 0.131f)));
+        rgb = lerp(rgb, sep, gSepia);
+    }
+    // Extra grayscale mix (on top of `saturate`), by amount.
+    if (gGrayscale > 0.0f) {
+        float lg = dot(rgb, float3(0.299f, 0.587f, 0.114f));
+        rgb = lerp(rgb, float3(lg, lg, lg), gGrayscale);
+    }
+    // Vignette: radial darkening toward the corners.
+    if (gVignette > 0.0f) {
+        float2 d = i.uv - 0.5f;
+        float dist = length(d) * 1.41421356f;   // 0 at centre, ~1 at corners
+        float v = smoothstep(0.75f, 1.0f, dist);
+        rgb *= (1.0f - gVignette * v);
+    }
+    // Scanlines: subtle horizontal banding, frequency tied to backbuffer height
+    // so it reads consistently across resolutions.
+    if (gScanlines > 0.0f) {
+        float freq = max(gResY, 1.0f) * 0.5f * 3.14159265f;
+        float s = 0.5f + 0.5f * sin(i.uv.y * freq);
+        rgb *= (1.0f - gScanlines * 0.5f * (1.0f - s));
+    }
+    // Colour inversion (last, so the whole graded image inverts), by amount.
+    if (gInvert > 0.0f) {
+        rgb = lerp(rgb, 1.0f - rgb, gInvert);
+    }
+    return float4(saturate(rgb), c.a);
 }
 )";
 
@@ -262,8 +321,8 @@ struct Renderer::Impl {
     ComPtr<ID3D12PipelineState>  pso_text;
     ComPtr<ID3D12PipelineState>  pso_sdf;   // Phase 5: SDF font rendering
 
-    // ---- Saturation post-process (signed-byte grayscale control) ----------
-    int8_t                       grayscale_ = 0;   // -128..127; 0=original, <0 grayer, >0 more vivid
+    // ---- Visual-filters post-process (cosmetic fullscreen stack) ----------
+    VisualFilters                filters_;        // brightness/contrast/saturate/sepia/vignette/scanlines
     ComPtr<ID3D12Resource>       post_tex;          // offscreen scene target
     D3D12_CPU_DESCRIPTOR_HANDLE  post_rtv{};        // its RTV (own 1-slot heap)
     ComPtr<ID3D12DescriptorHeap> post_rtv_heap;
@@ -446,7 +505,19 @@ void Renderer::Impl::create_post_target(int w, int h) {
 }
 
 void Renderer::Impl::update_post_cb() {
-    if (post_cb_map) post_cb_map[0] = 1.0f + static_cast<float>(grayscale_) / 128.0f;
+    if (!post_cb_map) return;
+    // Mirror the active VisualFilters into the 256-byte PostCB (8 floats used).
+    post_cb_map[0] = filters_.brightness;
+    post_cb_map[1] = filters_.contrast;
+    post_cb_map[2] = filters_.saturate;
+    post_cb_map[3] = filters_.sepia;
+    post_cb_map[4] = filters_.vignette;
+    post_cb_map[5] = filters_.scanlines;
+    post_cb_map[6] = filters_.hue;
+    post_cb_map[7] = filters_.grayscale;
+    post_cb_map[8] = filters_.invert;
+    post_cb_map[9] = static_cast<float>(width);
+    post_cb_map[10] = static_cast<float>(height);
 }
 
 // ---------------------------------------------------------------------------
@@ -1304,7 +1375,7 @@ bool Renderer::init(void* hwnd, int w, int h, bool vsync) {
     // ---- Back buffers -----------------------------------------------------
     if (!d.resize_buffers(w, h)) return false;
     d.create_post_target(w, h);
-    d.update_post_cb();   // grayscale_ == 0 -> gSat = 1.0 (original)
+    d.update_post_cb();   // neutral filters -> identity (scene presented untouched)
 
     // ---- 1x1 white texture for solid-color rects --------------------------
     d.white_texture = d.alloc_texture_slot(1, 1, false);
@@ -1368,7 +1439,7 @@ void Renderer::begin_frame() {
     cl->RSSetScissorRects(1, &scissor);
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv;
-    if (d.grayscale_ != 0 && d.post_tex && d.pso_post && d.post_root_sig) {
+    if (d.filters_.active() && d.post_tex && d.pso_post && d.post_root_sig) {
         // Render the scene into the offscreen post target; the saturation
         // pass runs in end_frame() right before presenting.
         if (d.post_state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
@@ -1404,7 +1475,7 @@ void Renderer::end_frame() {
 
     auto* cl = d.lists[d.frame].Get();
 
-    if (d.grayscale_ != 0 && d.post_tex && d.pso_post && d.post_root_sig) {
+    if (d.filters_.active() && d.post_tex && d.pso_post && d.post_root_sig) {
         // Apply saturation: sample the offscreen scene into the back buffer.
         D3D12_RESOURCE_BARRIER b0 = transition(d.back_buffers[d.frame].Get(),
             D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1486,12 +1557,23 @@ void Renderer::set_clear_color(const Color& c) {
 
 void Renderer::set_grayscale(int8_t v) {
     if (!impl_) return;
-    impl_->grayscale_ = v;
+    impl_->filters_.saturate = 1.0f + static_cast<float>(v) / 128.0f;
     impl_->update_post_cb();
 }
 
 int8_t Renderer::grayscale() const {
-    return impl_ ? impl_->grayscale_ : 0;
+    if (!impl_) return 0;
+    return static_cast<int8_t>((impl_->filters_.saturate - 1.0f) * 128.0f);
+}
+
+void Renderer::set_visual_filters(const VisualFilters& vf) {
+    if (!impl_) return;
+    impl_->filters_ = vf;
+    impl_->update_post_cb();
+}
+
+VisualFilters Renderer::visual_filters() const {
+    return impl_ ? impl_->filters_ : VisualFilters{};
 }
 
 bool Renderer::capture_frame(std::vector<std::uint8_t>& out_rgba) {

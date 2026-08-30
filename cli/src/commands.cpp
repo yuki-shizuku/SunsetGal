@@ -266,7 +266,13 @@ std::string find_python() {
     if (const char* env = std::getenv("SG_PYTHON")) {
         if (*env) return env;
     }
-    for (const char* cand : {"python", "py", "python3"}) {
+    // The embedded runtime is CPython 3.10, so the packager MUST compile author
+    // .py with a *matching* interpreter — the resulting .pyc bytecode magic must
+    // agree with the runtime or zipimport fails with "bad magic number". Prefer
+    // 3.10-pinned commands before falling back to a generic `python` (which may
+    // be a different minor version and silently emit incompatible bytecode).
+    for (const char* cand : {"py -3.10", "python3.10", "python310",
+                             "python", "py", "python3"}) {
         const std::string test = std::string(cand) + " --version >nul 2>&1";
         if (std::system(test.c_str()) == 0) return cand;
     }
@@ -293,8 +299,14 @@ fs::path find_packager(const fs::path& exe_dir, const fs::path& cwd) {
 // host console may be UTF-8 while the C runtime defaults to GBK; a narrow
 // std::system() would mangle CJK paths, so we pass UTF-16 directly.
 int launch_packager(const std::wstring& packager, const std::wstring& project,
-                    const std::vector<std::wstring>& extra) {
-    std::wstring cmd = L"python \"" + packager + L"\" \"" + project + L"\"";
+                    const std::vector<std::wstring>& extra,
+                    const std::string& python = "python") {
+    // Honor the interpreter resolved by find_python() (which prefers a 3.10
+    // build matching the embedded runtime) rather than hardcoding `python`,
+    // which previously ignored SG_PYTHON and silently produced wrong-version
+    // bytecode. `python` may contain a switch (e.g. "py -3.10").
+    std::wstring pyw = utf8_path(python).wstring();
+    std::wstring cmd = pyw + L" \"" + packager + L"\" \"" + project + L"\"";
     for (const auto& a : extra) cmd += L" " + a;
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -350,7 +362,7 @@ int cmd_package(const Context& ctx, const std::vector<std::string>& args) {
         }
     }
     spdlog::info("Packaging project (method={}, assets -> assets.rpa)", method);
-    const int rc = launch_packager(packager.wstring(), project_dir.wstring(), extra);
+    const int rc = launch_packager(packager.wstring(), project_dir.wstring(), extra, py);
     if (rc != 0) {
         spdlog::error("Packaging failed (packager exit code {}).", rc);
         return rc;
@@ -636,7 +648,7 @@ int cmd_check(const Context& ctx, const std::vector<std::string>& args) {
     }
     spdlog::info("Checking project '{}' (manifest, .py syntax, asset refs)...",
                  project_dir.string());
-    const int rc = launch_packager(checker_py.wstring(), project_dir.wstring(), {});
+    const int rc = launch_packager(checker_py.wstring(), project_dir.wstring(), {}, py);
     if (rc == 0)
         fmt::print("Check OK: {} passed all checks.\n", project_dir.string());
     else

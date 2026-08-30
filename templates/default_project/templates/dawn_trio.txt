@@ -1,0 +1,10 @@
+# Scene template (plain text). Call: sg.apply_template("templates/dawn_trio.txt")
+# Keys: NAME / BG / CHAR: <name> <path> <x> <y> <scale> / MUSIC: <path> <volume>
+NAME: Dawn Trio
+BG: assets/bg/morning.png
+CHAR: alice  assets/char/alice.png  0.20 1.00 0.90
+CHAR: bob    assets/char/bob.png    0.50 1.00 0.95
+CHAR: carol  assets/char/carol.png  0.80 1.00 0.90
+MUSIC: assets/bgm/calm.ogg   0.80
+MUSIC: assets/bgm/battle.ogg  0.70
+MUSIC: assets/bgm/tension.ogg 0.90

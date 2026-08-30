@@ -26,14 +26,44 @@ Interaction = Any
 def background(path: str) -> None:
     """设置背景图片路径（相对项目根目录，或绝对路径）。立即生效。"""
 
-def show(path: str, *, x: float = 0.06, h: float = 0.72) -> None:
-    """显示立绘。x 为水平位置 (0..1，左对齐比例)，h 为高度比例 (0..1)。"""
+def show(path: str, *, x: float = 0.06, h: float = 0.72, scale: float = 1.0, z: int = 0) -> None:
+    """显示立绘（写入名为 "main" 的角色槽）。x 为水平位置 (0..1，左对齐比例)，
+    h 为高度比例 (0..1)，scale 为缩放系数，z 为图层深度（越大越靠前）。"""
 
-def hide() -> None:
-    """隐藏当前立绘。"""
+def hide(name: str = "main") -> None:
+    """隐藏指定名称的角色槽（默认 "main"）。"""
 
 def set_character_pos(x: float, y: float, h: float = 0.72) -> None:
     """覆盖立绘位置 (x, y, h 均在 0..1)。"""
+
+# ---------------------------------------------------------------------------
+# Phase 6：多角色分层场景
+# ---------------------------------------------------------------------------
+
+def char(name: str, path: str = None, *, x: float = 0.06, y: float = 0.0,
+         h: float = 0.72, scale: float = 1.0, z: int = 0) -> None:
+    """显示 / 更新一个命名角色槽。省略 path 时仅重定位（槽不存在则无效）。
+    x/y 为 0..1 位置，h 为高度比例，scale 为缩放，z 为图层深度。"""
+
+def clear_characters() -> None:
+    """清空所有角色槽（含 "main"）。"""
+
+def move_character(name: str, *, x: float = None, y: float = None, h: float = None,
+                   scale: float = None, z: int = None) -> None:
+    """仅重定位已存在的角色槽（只更新实际传入的字段）。"""
+
+def set_expression(name: str, path: str) -> None:
+    """替换已存在角色槽的立绘图片（表情切换）。"""
+
+def set_tint(name: str, *, r: float = 1.0, g: float = 1.0, b: float = 1.0,
+             a: float = 1.0) -> None:
+    """设置角色槽的 RGBA 着色 (0..1)；全部设为 1 即还原为白色。"""
+
+def anim(name: str, frames: List[str], *, fps: float = 8.0, loop: bool = True) -> None:
+    """在角色槽上循环播放一组图片路径作为逐帧动画（frames 需 >= 2 张）。"""
+
+def stop_anim(name: str) -> None:
+    """停止角色槽的逐帧动画。"""
 
 # ---------------------------------------------------------------------------
 # 对话 / 菜单（交互指令，需 yield）
@@ -77,6 +107,28 @@ def play_bgm(path: str, *, volume: float = 1.0, loop: bool = True) -> None:
 
 def stop_bgm() -> None:
     """停止背景音乐。"""
+
+
+def bgm_fade(*, secs: float = 1.0) -> None:
+    """在 secs 秒内把当前 BGM 平滑淡出到静音，然后停止并释放句柄（立即触发，不阻塞剧本）。"""
+
+def bgm_fade_out(*, secs: float = 1.0) -> None:
+    """bgm_fade() 的别名（淡出并停止）。"""
+
+def bgm_crossfade(path: str, *, secs: float = 1.0, volume: float = 1.0) -> None:
+    """BGM 交叉淡入淡出：旧 BGM 淡出的同时新 path 淡入（smoothstep 无硬切）；当前无 BGM 时退化为立即播放。"""
+
+def apply_template(path: str, *, fmt: str = "auto") -> None:
+    """场景模板：一键套用多音乐/多场景/多人物快照（背景+多立绘+首支 BGM 交叉淡入）。格式 json/txt/cfg/binary/encrypted，可省略由扩展名+魔数自动嗅探。"""
+
+def template_music(*, index: int = 0) -> None:
+    """在已套用模板的多曲列表中，交叉淡入 music[index]（默认第 0 首）。"""
+
+def template_next_music() -> None:
+    """在已套用模板的多曲列表中循环切到下一首并交叉淡入。"""
+
+def save_template(path: str, *, fmt: str = "json", name: str | None = None) -> None:
+    """存档模板：把当前场景（背景+立绘+正在播放的 BGM 列表）序列化为模板文件。格式 json/txt/cfg/binary/encrypted。"""
 
 def play_sfx(path: str, *, volume: float = 1.0) -> None:
     """播放音效。"""

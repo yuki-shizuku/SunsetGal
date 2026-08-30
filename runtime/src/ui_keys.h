@@ -16,9 +16,16 @@
 //       "quick_save":    "F5",   "quick_load": "",
 //       "delete_slot":   "Delete",                    // P2: delete a save slot
 //       "skip":          "Tab",  "skip_hold": "Ctrl",   // player skip mode
-//       "history":       "H"                            // dialogue backlog
+//       "history":       "H",                          // dialogue backlog
+//       "fullscreen":    "F11"                         // player fullscreen toggle
 //     }
 //   }
+//
+// The fullscreen toggle (default F11) lets the player switch between windowed
+// and borderless fullscreen at any time. The author disables it by setting the
+// binding to an empty string ("fullscreen": "") — exactly like unbinding any
+// other slot. The *initial* fullscreen state is a separate, author-only knob:
+// the "window.fullscreen" boolean in sg_project.json (see application.h).
 //
 // Recognized key names (case-insensitive):
 //   Enter/Return, Space, Esc/Escape, Tab, Backspace, Delete, Insert,
@@ -72,6 +79,10 @@ public:
     int   skip        = VK_TAB;
     int   skip_hold   = VK_CONTROL;
     int   history     = 'H';
+    // Player fullscreen toggle (default F11). Set to 0 (e.g. "fullscreen": "")
+    // to disable the runtime toggle entirely; the author can still force an
+    // initial fullscreen state via "window.fullscreen" in sg_project.json.
+    int   fullscreen  = VK_F11;
 };
 
 // Parses a key name (case-insensitive) to a virtual-key code; 0 if unknown.
@@ -205,6 +216,7 @@ inline void KeyBindings::apply_json(const std::string& s) {
         else if (key == "skip")          first_valid(skip);
         else if (key == "skip_hold")     first_valid(skip_hold);
         else if (key == "history")       first_valid(history);
+        else if (key == "fullscreen")    first_valid(fullscreen);
         // Unknown key: ignore.
     }
 }

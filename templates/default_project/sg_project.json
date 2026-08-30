@@ -14,7 +14,8 @@
     "width": 1280,
     "height": 720,
     "vsync": true,
-    "bg_color": "#05070F"
+    "bg_color": "#05070F",
+    "fullscreen": false
   },
   "keys": {
     "advance": ["Enter", "Space"],
@@ -27,10 +28,20 @@
     "page_prev": "PageUp",
     "page_next": "PageDown",
     "quick_save": "F5",
-    "quick_load": ""
+    "quick_load": "",
+    "history": "H",
+    "fullscreen": "F11"
   },
   "ui": {
     "dialogue": "ui/dialogue.json"
+  },
+  "art_filters": {
+    "vignette": false,
+    "sepia": false,
+    "scanlines": false,
+    "hue": false,
+    "grayscale": false,
+    "invert": false
   },
   "ui_strings": {
     "pause.hint": ""

@@ -119,6 +119,15 @@ inline constexpr UiStringDef kUiStringDefaults[] = {
     {"settings.skip_mode",        "\u5feb\u8fdb\u6a21\u5f0f"},        // 快进模式
     {"settings.skip_mode_read",   "\u5df2\u8bfb\u53ea\u8df3"},        // 已读只跳
     {"settings.skip_mode_all",    "\u5168\u90e8\u8df3\u8fc7"},        // 全部跳过
+    {"settings.fullscreen",       "\u5168\u5c4f"},                    // 全屏
+    {"settings.fullscreen_on",    "\u5f00"},                          // 开
+    {"settings.fullscreen_off",   "\u5173"},                          // 关
+    {"settings.vignette",   "\u6697\u89d2"},                          // 暗角
+    {"settings.sepia",      "\u68d5\u8910"},                         // 棕褐
+    {"settings.scanlines",  "\u626b\u63cf\u7ebf"},                   // 扫描线
+    {"settings.hue",        "\u8272\u76f8\u65cb\u8f6c"},             // 色相旋转
+    {"settings.grayscale",  "\u7070\u5ea6"},                         // 灰度
+    {"settings.invert",     "\u53cd\u8272"},                         // 反色
     {"settings.hint",             "\u2191\u2193 \u9009\u62e9   \u62d6\u62fd/\u2190\u2192 \u8c03\u6574   \u76f4\u63a5\u8f93\u5165\u6570\u5b57   Esc \u8fd4\u56de"},  // controls hint
 
     // Load-slot picker (title screen > 读取存档).
@@ -178,6 +187,15 @@ inline constexpr UiStringDef kUiStringEn[] = {
     {"settings.skip_mode",        "Skip Mode"},
     {"settings.skip_mode_read",   "Read Only"},
     {"settings.skip_mode_all",    "Skip All"},
+    {"settings.fullscreen",       "Fullscreen"},
+    {"settings.fullscreen_on",    "On"},
+    {"settings.fullscreen_off",    "Off"},
+    {"settings.vignette",   "Vignette"},
+    {"settings.sepia",      "Sepia"},
+    {"settings.scanlines",  "Scanlines"},
+    {"settings.hue",        "Hue Rotate"},
+    {"settings.grayscale",  "Grayscale"},
+    {"settings.invert",     "Invert"},
     {"settings.hint",             "\u2191\u2193 select   drag/\u2190\u2192 adjust   type number   Esc back"},
 
     {"load.title",                "Load Game"},

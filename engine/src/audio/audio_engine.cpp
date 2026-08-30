@@ -354,6 +354,17 @@ void AudioEngine::set_volume(SoundHandle h, float v) {
     if (s && s->voice) s->voice->SetVolume(v);
 }
 
+bool AudioEngine::is_playing(SoundHandle h) const {
+    if (!impl_) return false;
+    const Sound* s = impl_->get(h);
+    if (!s || !s->voice) return false;
+    XAUDIO2_VOICE_STATE st{};
+    s->voice->GetState(&st);
+    // BuffersQueued > 0 means audio is still queued/rendering. A one-shot that
+    // has fully played drains to 0; a looping BGM keeps >= 1.
+    return st.BuffersQueued > 0;
+}
+
 // ---------------------------------------------------------------------------
 // Phase 5: streaming audio
 // ---------------------------------------------------------------------------

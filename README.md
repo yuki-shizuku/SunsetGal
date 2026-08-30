@@ -24,7 +24,7 @@ The engine targets creators and studios who need:
 
 ## Project Status
 
-✅ **Phases 1–5 complete**; main-page UI + save/load added on top of Phase 5.
+✅ **Phases 1–6 complete**; main-page UI + save/load + multi-character layered scenes added on top of Phase 5.
 
 - ✅ Win32 window, message pump, DPI-aware sizing hooks
 - ✅ `Application` orchestration with pImpl subsystems
@@ -44,7 +44,8 @@ The engine targets creators and studios who need:
 - ✅ **Script variables + branching** — `sg.set_var/get_var` engine table; `sg.menu(var=name)` auto-records the chosen index on replay; rewind / load rebuilds the table deterministically
 - ✅ **Voice channel** — `sg.voice(path)` plays voice lines on a dedicated audio bus (replaces the previous clip on each new call)
 - ✅ **CLI check** — `sunset-gal check <dir>` static validation (manifest schema, Python `ast.parse`, resource-reference scan for `background`/`show`/`play_bgm`/`play_sfx`/`voice`)
-- ✅ Catch2 unit tests (**652 assertions, 67 test cases**)
+- ✅ **Phase 6 — Multi-character layered scenes** — named character slots via `sg.char(name, path, x, y, h, scale, z)` with depth `z` for back-to-front layering; `sg.set_expression(name, path)` swaps a slot's sprite, `sg.anim(name, frames, fps, loop)` plays frame animation (auto-advances in `tick`, freezes on pause), `sg.set_tint(name, r, g, b, a)` tints a slot, `sg.move_character(name, **kwargs)` repositions, `sg.hide(name)` / `sg.clear_characters()` remove slots. The runtime draws every visible slot back-to-front with a per-slot texture cache and tint. `sg.show` is retained as a thin wrapper over slot `"main"`.
+- ✅ Catch2 unit tests (**717 assertions, 73 test cases**)
 - ✅ SDF font baking; ✅ OGG/MP3/FLAC streaming (via Media Foundation, zero third-party deps); ✅ DPI adaptive UI
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full module / threading / tooling notes.
@@ -84,9 +85,10 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full module / threadi
 | **2. Core Rendering** | 2 months | ✅ Complete | DX12 pipeline, DirectWrite fonts, WIC decode, 9-slice UI, GPU capture. |
 | **3. Scripting Integration** | 1 month | ✅ Complete | Embedded Python 3.10, `sg` module, generator coroutines, keyboard/mouse input. |
 | **4. Audio & Packaging** | 1 month | ✅ Complete | XAudio2 playback, WAVE decode, SGVK .vpk encryption, CLI `build` packager. |
-| **5. Test & Polish** | 1 month | ✅ Complete | Catch2 tests (**652/652 PASS**, 67 cases), MiniDump crash handler, mouse input, `--crash-test`. |
+| **5. Test & Polish** | 1 month | ✅ Complete | Catch2 tests (**717/717 PASS**, 73 cases), MiniDump crash handler, mouse input, `--crash-test`. |
 | **9. Dialogue Streaming** | — | ✅ Complete | Typewriter text with `--text-speed`, UTF-8 code-point safe streaming. |
 | **Main Page & Save/Load** | — | ✅ Complete | Configurable title screen (`ui/main_page.json`), replay-based save/load with slot thumbnails, settings storage. |
+| **6. Multi-character scenes** | — | ✅ Complete | Named character slots with depth layering (`sg.char`/`sg.hide`/`sg.clear_characters`), expression swap (`sg.set_expression`), frame animation (`sg.anim`/`sg.stop_anim`), per-slot tint (`sg.set_tint`) + scale; runtime draws all slots back-to-front with per-slot texture cache. |
 
 ---
 
@@ -327,7 +329,72 @@ guarded so an in-progress crossfade is never cut short.
 `fade_prev_bg`/`fade_new_bg` 并在结束时提交新背景，运行时同时绘制两张背景
 （旧 `1-t`、新 `t`）；自动推进/跳过/`--shot` 自动推进均做了保护，不会打断
 进行中的过渡。可用 `run.exe --crossfade` 与 `sg_verify_ui.py` 的 `e_crossfade`
-场景做无头验证，逻辑由 `test_transition.cpp` 的 `[xfade]` 用例覆盖。
+ 场景做无头验证，逻辑由 `test_transition.cpp` 的 `[xfade]` 用例覆盖。
+
+### Multi-character layered scenes (Phase 6) / 多角色分层场景
+
+Before Phase 6 the engine supported exactly **one** character sprite (`sg.show` /
+`sg.hide`). Phase 6 generalizes this to **named slots** layered by a depth `z`
+(back-to-front), each with its own position, scale, tint, expression, and frame
+animation — so two or more characters can share the screen, and a single
+character can change pose or wave without re-`show`-ing.
+
+```python
+def main():
+    sg.background("room.png")
+
+    # 角色 A：后排 (z=0)
+    sg.char("mei", "mei_idle.png", x=0.22, h=0.9, z=0)
+    yield sg.say("梅", "你来了。")
+
+    # 角色 B：前排 (z=1) —— 同屏分层
+    sg.char("lin", "lin_idle.png", x=0.62, h=0.9, z=1)
+    yield sg.say("言", "我占好位置了。")
+
+    # 表情切换：换一张立绘
+    sg.set_expression("mei", "mei_smile.png")
+    yield sg.say("梅", "（笑）")
+
+    # 逐帧动画：lin 挥手 (两张帧图循环)
+    sg.anim("lin", ["lin_a.png", "lin_b.png"], fps=4, loop=True)
+    yield sg.wait(2.0)
+    sg.stop_anim("lin")
+
+    # 着色：给 lin 一点暖调
+    sg.set_tint("lin", r=1.0, g=0.85, b=0.8)
+    yield sg.say("言", "（被晚霞染暖了些）")
+
+    sg.hide("lin")                 # 只隐藏 lin，mei 仍在
+    yield sg.say("梅", "……安静也挺好。")
+
+    sg.clear_characters()          # 清空全部角色
+    sg.end()
+```
+
+How it works: the script host keeps a `std::map<std::string, CharSprite>`
+`chars_` keyed by slot name. `sg.show` is now a thin wrapper that writes slot
+`"main"` (so legacy scripts keep working). `characters()` returns only visible
+slots with a non-empty path, **sorted by `z` ascending**; the runtime draws each
+through a per-slot texture cache (`char_tex_`) and applies the slot tint via the
+existing `draw_texture(tex, x, y, w, h, Color)` overload. Frame animation
+advances inside `ScriptHost::tick(dt)` using `anim_fps`, so it **freezes
+automatically when the game is paused** (no `tick` while paused). All slot
+state is plain engine state, so save/load and replay rebuild it deterministically.
+
+- **Headless verification** — `run.exe <project> --auto-quick-save --shot out.png
+  --frames N` captures a Story frame; the multi-character demo at
+  `../SunsetGal-code_example` exercises every slot API above.
+- **Backward compatibility** — `sg.show` / `sg.hide` / `sg.set_character_pos`
+  still target slot `"main"`; existing scripts need no changes.
+
+中文摘要：Phase 6 把"单立绘"升级为**命名角色槽**——按深度 `z` 从后往前分层，
+每槽独立位置 / 缩放 / 着色 / 表情 / 逐帧动画，支持多角色同屏与单人换姿。`sg.show`
+现在只是写入名为 `"main"` 的槽（旧脚本无需改动）。`characters()` 返回可见且
+有图的非空槽、按 `z` 升序；运行时逐槽走独立纹理缓存 `char_tex_` 并用
+`draw_texture(..., Color)` 叠加槽着色。逐帧动画在 `tick(dt)` 内按 `anim_fps`
+推进，因此**暂停时自动冻结**（暂停不调用 `tick`）。槽状态均为引擎普通状态，
+存档/读档/重放会确定性重建。无头可用 `--auto-quick-save --shot` 验证；
+`../SunsetGal-code_example` 演示了上述全部槽 API。
 
 ### Scaffold a new project
 

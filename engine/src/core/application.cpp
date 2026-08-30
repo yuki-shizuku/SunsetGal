@@ -46,6 +46,7 @@ bool Application::init(const ApplicationConfig& cfg) {
     spdlog::info("  title    : {}", narrow(cfg.title));
     spdlog::info("  size     : {}x{}", cfg.width, cfg.height);
     spdlog::info("  vsync    : {}", cfg.vsync);
+    spdlog::info("  fullscreen: {}", cfg.fullscreen);
     spdlog::info("  project  : {}", cfg.projectRoot);
     spdlog::info("  script   : {}", cfg.scriptPath);
     spdlog::info("  archive  : {}", cfg.archivePath);
@@ -56,7 +57,7 @@ bool Application::init(const ApplicationConfig& cfg) {
 
     // ---- Window (Phase 1 — real Win32) ------------------------------------
     impl_->window = std::make_unique<Window>();
-    if (!impl_->window->create(cfg.title, cfg.width, cfg.height)) {
+    if (!impl_->window->create(cfg.title, cfg.width, cfg.height, cfg.fullscreen)) {
         spdlog::critical("Failed to create Win32 window");
         return false;
     }
