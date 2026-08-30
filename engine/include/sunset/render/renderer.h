@@ -90,6 +90,12 @@ public:
     // Upload raw RGBA8 pixels (no copy after return).
     TextureHandle create_texture_rgba(int width, int height, const std::uint8_t* rgba);
 
+    // Update the content of an existing texture from RGBA8 pixels.
+    // The texture must have been created with create_texture_rgba() and
+    // the new data must match the texture's dimensions.  Used for video
+    // frame updates where re-creating a texture each frame is wasteful.
+    void update_texture_rgba(TextureHandle tex, const std::uint8_t* rgba);
+
     void texture_size(TextureHandle tex, int& out_w, int& out_h) const;
     void release_texture(TextureHandle tex);
 

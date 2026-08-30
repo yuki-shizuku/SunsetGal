@@ -880,6 +880,22 @@ TextureHandle Renderer::create_texture_rgba(int w, int h, const std::uint8_t* rg
     return tex;
 }
 
+void Renderer::update_texture_rgba(TextureHandle tex, const std::uint8_t* rgba) {
+    if (!impl_ || !impl_->ready || !rgba || tex == kInvalidTexture) return;
+    auto& d = *impl_;
+    const int slot = static_cast<int>(tex) - 1;
+    if (slot < 0 || slot >= static_cast<int>(d.textures.size())) return;
+    auto& t = d.textures[slot];
+    if (!t.valid || t.r8) return;  // only RGBA textures can be updated
+    d.queue_upload(tex, rgba, t.h, t.w * 4);
+    if (d.in_frame) {
+        auto ups = d.process_pending_uploads(d.lists[d.frame].Get());
+        for (auto& u : ups) d.frame_uploads[d.frame].push_back(u);
+    } else {
+        d.submit_immediate();
+    }
+}
+
 void Renderer::texture_size(TextureHandle tex, int& out_w, int& out_h) const {
     out_w = out_h = 0;
     if (!impl_) return;
@@ -965,10 +981,9 @@ void Renderer::Impl::draw_text_impl(FontHandle font, const char* text,
                                     const Color& c, float max_width) {
     if (!fonts || !text || font == kInvalidFont) return;
 
-    spdlog::info("[Render] draw_text_impl: font={} text='{}' size={} max_width={}",
-                 font, text, size, max_width);
-
-    spdlog::info("[Render]   is_sdf={} line_h={:.2f} scale={:.4f} ascent={:.2f}",
+    spdlog::debug("[Render] draw_text_impl: font={} text='{}' size={} max_width={}",
+                  font, text, size, max_width);
+    spdlog::debug("[Render]   is_sdf={} line_h={:.2f} scale={:.4f} ascent={:.2f}",
                  fonts->is_sdf_font(font), fonts->line_height(font),
                  (size > 0.0f) ? size / fonts->line_height(font) : 1.0f,
                  fonts->ascent(font) * ((size > 0.0f) ? size / fonts->line_height(font) : 1.0f));
@@ -1330,9 +1345,9 @@ bool Renderer::init(void* hwnd, int w, int h, bool vsync) {
             prs.pStaticSamplers   = &psamp;
             prs.Flags             = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
-            ComPtr<ID3DBlob> rs_blob, rs_err;
+            ComPtr<ID3DBlob> rs_blob2, rs_err2;
             HRESULT phr = D3D12SerializeRootSignature(&prs, D3D_ROOT_SIGNATURE_VERSION_1,
-                                                     &rs_blob, &rs_err);
+                                                     &rs_blob2, &rs_err2);
             if (FAILED(phr)) {
                 spdlog::error("[Renderer] saturation root signature serialize failed: 0x{:08X}",
                               static_cast<unsigned>(phr));
@@ -1362,9 +1377,9 @@ bool Renderer::init(void* hwnd, int w, int h, bool vsync) {
             }
         }
         // Dedicated CB (root CBV) carrying the saturation factor.
-        D3D12_RESOURCE_DESC cb_desc = buffer_desc(256);
+        D3D12_RESOURCE_DESC cb_desc2 = buffer_desc(256);
         if (FAILED(d.device->CreateCommittedResource(
-                &up_heap, D3D12_HEAP_FLAG_NONE, &cb_desc,
+                &up_heap, D3D12_HEAP_FLAG_NONE, &cb_desc2,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&d.post_cb)))) {
             spdlog::error("[Renderer] post CB allocation failed");
         } else {

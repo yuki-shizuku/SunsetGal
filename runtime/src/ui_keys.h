@@ -78,6 +78,9 @@ public:
     // frame (default Ctrl). `history` opens the dialogue backlog (default H).
     int   skip        = VK_TAB;
     int   skip_hold   = VK_CONTROL;
+    // Auto mode toggle (default 'A'). When auto mode is on, dialogue advances
+    // automatically after a short delay once the line is fully streamed in.
+    int   auto_toggle  = 'A';
     int   history     = 'H';
     // Player fullscreen toggle (default F11). Set to 0 (e.g. "fullscreen": "")
     // to disable the runtime toggle entirely; the author can still force an
@@ -215,6 +218,7 @@ inline void KeyBindings::apply_json(const std::string& s) {
         else if (key == "delete_slot")   first_valid(del_slot);
         else if (key == "skip")          first_valid(skip);
         else if (key == "skip_hold")     first_valid(skip_hold);
+        else if (key == "auto")          first_valid(auto_toggle);
         else if (key == "history")       first_valid(history);
         else if (key == "fullscreen")    first_valid(fullscreen);
         // Unknown key: ignore.

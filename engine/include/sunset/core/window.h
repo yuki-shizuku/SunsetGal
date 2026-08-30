@@ -60,12 +60,15 @@ public:
     bool key_pressed(int vk) const;
     void clear_keys();
 
-    // Mouse input (Phase 5): WM_LBUTTONDOWN client coordinates accumulate in
-    // a queue (client pixels — the window is per-monitor DPI aware).
+    // Mouse input (Phase 5): WM_LBUTTONDOWN / WM_RBUTTONDOWN client
+    // coordinates accumulate in separate queues (client pixels — the window
+    // is per-monitor DPI aware).
     void on_click(int x, int y);
+    void on_right_click(int x, int y);
 
     // Consume the oldest buffered click, if any. Returns false when empty.
     bool pop_click(int& out_x, int& out_y);
+    bool pop_right_click(int& out_x, int& out_y);
     void clear_clicks();
 
     // Last known mouse position (client pixels), updated on every WM_MOUSEMOVE.

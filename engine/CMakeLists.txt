@@ -58,6 +58,7 @@ add_library(sg_engine STATIC
     src/resource/vpk.cpp
     src/persist.cpp
     src/style.cpp
+    src/video/video_player.cpp
 )
 
 target_include_directories(sg_engine

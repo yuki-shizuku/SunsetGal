@@ -104,6 +104,9 @@ struct ScriptHostImpl {
     std::string voice_cmd;     // "play:/path" / ""  (Phase G3: character voice)
     float       master_vol = 1.0f;
 
+    // Voice Gallery command (sg.voice_register / sg.voice_unlock).
+    std::string voice_gallery_cmd;  // "register:label|path" / "unlock:label" / ""
+
     // P2: BGM fade-out request (sg.bgm_fade()). "out" = fade current BGM to
     // silence over bgm_fade_secs then stop it; "" = no request pending.
     std::string bgm_fade_cmd;
@@ -210,6 +213,30 @@ struct ScriptHostImpl {
     // advance(choice) arrives with choice >= 0 the chosen index is recorded
     // into vars_[pending_menu_var] before the generator resumes.
     std::string pending_menu_var;
+
+    // ---- Video playback (OP/ED) -------------------------------------------
+    std::string video_cmd;       // "play:/path" / "stop" / ""
+
+    // ---- Image layer commands ---------------------------------------------
+    std::string image_cmd;       // "show:name|path|x|y|w|h|z" / "remove:name" / "clear" / ""
+
+    // ---- Background animation commands ------------------------------------
+    std::string bg_anim_cmd;     // "pan:x|y|dur" / "zoom:scale|dur" / ""
+
+    // ---- Screen filter commands -------------------------------------------
+    std::string filter_cmd;      // "filter:type|intensity" / ""
+
+    // ---- Notification commands --------------------------------------------
+    std::string notify_cmd;      // "notify:text|duration" / ""
+
+    // ---- Visited label tracking -------------------------------------------
+    std::set<std::string> visited_labels_;
+    std::map<std::string, int>  label_visit_count_;
+    bool video_playing = false;  // true while video is being decoded by the runtime
+    bool video_eos = false;      // set to true by the runtime when EOS is reached
+
+    // ---- CG Gallery / Music Room -------------------------------------------
+    std::string cg_cmd;          // "register:label|path" / "unlock:label" / ""
 };
 
 namespace {
@@ -829,6 +856,171 @@ PyObject* sg_wait(PyObject*, PyObject* args) {
     return Py_BuildValue("(sd)", "wait", secs);
 }
 
+// ---- Video playback (yield-based) -----------------------------------------
+
+PyObject* sg_play_video(PyObject*, PyObject* args) {
+    const char* path = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &path)) return nullptr;
+    if (g_impl && path) g_impl->video_cmd = "play:" + std::string(path);
+    PyErr_Clear();
+    return Py_BuildValue("(ss)", "play_video", path ? path : "");
+}
+
+// ---- CG Gallery (immediate, no yield) --------------------------------------
+
+PyObject* sg_cg_register(PyObject*, PyObject* args) {
+    const char* label = nullptr;
+    const char* image = nullptr;
+    if (!PyArg_ParseTuple(args, "ss", &label, &image)) return nullptr;
+    if (g_impl && label && image)
+        g_impl->cg_cmd = "register:" + std::string(label) + "|" + std::string(image);
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_cg_unlock(PyObject*, PyObject* args) {
+    const char* label = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &label)) return nullptr;
+    if (g_impl && label)
+        g_impl->cg_cmd = "unlock:" + std::string(label);
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// ---- Voice Gallery API -----------------------------------------------------
+
+PyObject* sg_voice_register(PyObject*, PyObject* args) {
+    const char* label = nullptr;
+    const char* path = nullptr;
+    if (!PyArg_ParseTuple(args, "ss", &label, &path)) return nullptr;
+    if (g_impl && label && path)
+        g_impl->voice_gallery_cmd = "register:" + std::string(label) + "|" + std::string(path);
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_voice_unlock(PyObject*, PyObject* args) {
+    const char* label = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &label)) return nullptr;
+    if (g_impl && label)
+        g_impl->voice_gallery_cmd = "unlock:" + std::string(label);
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
+// ---- Image layer API --------------------------------------------------------
+
+PyObject* sg_image(PyObject*, PyObject* args, PyObject* kw) {
+    const char* name = nullptr;
+    const char* path = nullptr;
+    double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+    int z = 0;
+    static const char* kwlist[] = {"name", "path", "x", "y", "w", "h", "z", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ss|ddddi", (char**)kwlist,
+                                     &name, &path, &x, &y, &w, &h, &z))
+        return nullptr;
+    PyErr_Clear();
+    if (g_impl && name && path) {
+        std::string cmd = "show:" + std::string(name) + "|" + std::string(path)
+                        + "|" + std::to_string(x) + "|" + std::to_string(y)
+                        + "|" + std::to_string(w) + "|" + std::to_string(h)
+                        + "|" + std::to_string(z);
+        g_impl->image_cmd = cmd;
+    }
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_remove_image(PyObject*, PyObject* args) {
+    const char* name = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
+    PyErr_Clear();
+    if (g_impl && name)
+        g_impl->image_cmd = "remove:" + std::string(name);
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_clear_images(PyObject*, PyObject*) {
+    if (g_impl) g_impl->image_cmd = "clear";
+    Py_RETURN_NONE;
+}
+
+// ---- Background animation API -----------------------------------------------
+
+PyObject* sg_bg_pan(PyObject*, PyObject* args, PyObject* kw) {
+    double x = 0.0, y = 0.0, dur = 1.0;
+    static const char* kwlist[] = {"x", "y", "duration", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|ddd", (char**)kwlist, &x, &y, &dur))
+        return nullptr;
+    PyErr_Clear();
+    if (g_impl)
+        g_impl->bg_anim_cmd = "pan:" + std::to_string(x) + "|" + std::to_string(y)
+                            + "|" + std::to_string(dur);
+    Py_RETURN_NONE;
+}
+
+PyObject* sg_bg_zoom(PyObject*, PyObject* args, PyObject* kw) {
+    double scale = 1.0, dur = 1.0;
+    static const char* kwlist[] = {"scale", "duration", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "|dd", (char**)kwlist, &scale, &dur))
+        return nullptr;
+    PyErr_Clear();
+    if (g_impl)
+        g_impl->bg_anim_cmd = "zoom:" + std::to_string(scale) + "|" + std::to_string(dur);
+    Py_RETURN_NONE;
+}
+
+// ---- Screen filter API ------------------------------------------------------
+
+PyObject* sg_set_filter(PyObject*, PyObject* args, PyObject* kw) {
+    const char* type = nullptr;
+    double intensity = 1.0;
+    static const char* kwlist[] = {"type", "intensity", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|d", (char**)kwlist, &type, &intensity))
+        return nullptr;
+    PyErr_Clear();
+    if (g_impl && type)
+        g_impl->filter_cmd = std::string("filter:") + type + "|" + std::to_string(intensity);
+    Py_RETURN_NONE;
+}
+
+// ---- Notification API -------------------------------------------------------
+
+PyObject* sg_notify(PyObject*, PyObject* args, PyObject* kw) {
+    const char* text = nullptr;
+    double duration = 2.0;
+    static const char* kwlist[] = {"text", "duration", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "s|d", (char**)kwlist, &text, &duration))
+        return nullptr;
+    PyErr_Clear();
+    if (g_impl && text)
+        g_impl->notify_cmd = "notify:" + std::string(text) + "|" + std::to_string(duration);
+    Py_RETURN_NONE;
+}
+
+// ---- Visited label API (synchronous, no yield needed) -----------------------
+
+PyObject* sg_if_visited(PyObject*, PyObject* args) {
+    const char* label = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &label)) return nullptr;
+    PyErr_Clear();
+    if (g_impl && label && g_impl->visited_labels_.count(label)) {
+        Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
+}
+
+PyObject* sg_visited_count(PyObject*, PyObject* args) {
+    const char* label = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &label)) return nullptr;
+    PyErr_Clear();
+    int count = 0;
+    if (g_impl && label) {
+        auto it = g_impl->label_visit_count_.find(label);
+        if (it != g_impl->label_visit_count_.end()) count = it->second;
+    }
+    return PyLong_FromLong(static_cast<long>(count));
+}
+
 // ---- Screen effects (yield-based) -----------------------------------------
 
 PyObject* sg_fade_out(PyObject*, PyObject* args, PyObject* kw) {
@@ -1115,6 +1307,49 @@ PyMethodDef sg_methods[] = {
     {"transition",            sg_transition,            METH_VARARGS,
      "Scene transition (type, duration). Yield this value."},
 
+    // Video playback (OP/ED)
+    {"play_video",    sg_play_video,    METH_VARARGS,
+     "Play a video file (OP/ED). The script yields until the video ends."},
+
+    // CG Gallery
+    {"cg_register",   sg_cg_register,   METH_VARARGS,
+     "Register a CG entry (label, image_path)."},
+    {"cg_unlock",     sg_cg_unlock,     METH_VARARGS,
+     "Unlock a CG entry (label)."},
+
+    {"voice_register", sg_voice_register, METH_VARARGS,
+     "Register a voice gallery entry (label, path)."},
+    {"voice_unlock",   sg_voice_unlock,   METH_VARARGS,
+     "Unlock a voice gallery entry (label)."},
+
+    // Image layer API
+    {"image",         (PyCFunction)sg_image,         METH_VARARGS | METH_KEYWORDS,
+     "Show an image layer (name, path, x=0, y=0, w=0, h=0, z=0)."},
+    {"remove_image",  sg_remove_image,  METH_VARARGS,
+     "Remove an image layer by name."},
+    {"clear_images",  sg_clear_images,  METH_NOARGS,
+     "Remove all image layers."},
+
+    // Background animation API
+    {"bg_pan",        (PyCFunction)sg_bg_pan,        METH_VARARGS | METH_KEYWORDS,
+     "Pan the background (x, y, duration=1.0)."},
+    {"bg_zoom",       (PyCFunction)sg_bg_zoom,       METH_VARARGS | METH_KEYWORDS,
+     "Zoom the background (scale, duration=1.0)."},
+
+    // Screen filter API
+    {"set_filter",    (PyCFunction)sg_set_filter,    METH_VARARGS | METH_KEYWORDS,
+     "Set screen filter (type='none', intensity=1.0). Types: none, grayscale, sepia, vignette."},
+
+    // Notification API
+    {"notify",        (PyCFunction)sg_notify,        METH_VARARGS | METH_KEYWORDS,
+     "Show a toast notification (text, duration=2.0)."},
+
+    // Visited label API (synchronous)
+    {"if_visited",    sg_if_visited,    METH_VARARGS,
+     "Check if a label was visited during normal play (bool)."},
+    {"visited_count", sg_visited_count, METH_VARARGS,
+     "Number of times a label was visited (int)."},
+
     {nullptr, nullptr, 0, nullptr},
 };
 
@@ -1360,6 +1595,18 @@ void step_generator(ScriptHostImpl& d, int choice) {
                     Py_DECREF(res);
                     return;
                 }
+                // ---- Video playback (yield-based) -------------------------
+                if (k == "play_video" && PyTuple_Size(res) >= 2) {
+                    const char* path = PyUnicode_AsUTF8(PyTuple_GetItem(res, 1));
+                    d.video_cmd = path ? ("play:" + std::string(path)) : "";
+                    d.video_playing = !d.video_cmd.empty();
+                    d.video_eos = false;
+                    note_interaction(d);
+                    d.waiting = true;
+                    d.menu_flag = false;
+                    Py_DECREF(res);
+                    return;
+                }
                 // ---- Phase 7: transition (yield-based) --------------------
                 if (k == "transition" && PyTuple_Size(res) >= 3) {
                     const char* ttype = PyUnicode_AsUTF8(PyTuple_GetItem(res, 1));
@@ -1407,6 +1654,11 @@ void step_generator(ScriptHostImpl& d, int choice) {
                     }
                     // A label is otherwise a no-op marker: keep stepping to the
                     // next interaction without pausing the script.
+                    // Track visited labels during normal play (not replay).
+                    if (!d.replaying_) {
+                        d.visited_labels_.insert(lname);
+                        d.label_visit_count_[lname]++;
+                    }
                     Py_DECREF(res);
                     continue;
                 }
@@ -1817,6 +2069,17 @@ void ScriptHost::tick(double dt_seconds) {
             const float intensity = d.shake_intensity;
             d.shake_off_x = static_cast<float>(std::sin(t * 47.0) * intensity);
             d.shake_off_y = static_cast<float>(std::cos(t * 53.0) * intensity);
+        }
+        return;
+    }
+
+    // If waiting on video playback, check if EOS reached.
+    if (d.waiting && d.video_playing) {
+        if (d.video_eos) {
+            d.video_playing = false;
+            d.video_eos = false;
+            d.waiting = false;
+            step_generator(d, -1);
         }
         return;
     }
@@ -2294,6 +2557,89 @@ const std::vector<CallFrame>& ScriptHost::call_stack() const {
 
 void ScriptHost::set_call_stack(const std::vector<CallFrame>& frames) {
     if (impl_) impl_->call_stack_ = frames;
+}
+
+// ---- Video playback (OP/ED) ------------------------------------------------
+
+std::string ScriptHost::pop_video_command() {
+    if (!impl_) return {};
+    std::string cmd = std::move(impl_->video_cmd);
+    impl_->video_cmd.clear();
+    return cmd;
+}
+
+bool ScriptHost::video_playing() const {
+    return impl_ && impl_->video_playing;
+}
+
+void ScriptHost::set_video_ended() {
+    if (impl_) impl_->video_eos = true;
+}
+
+// ---- CG Gallery commands ---------------------------------------------------
+
+std::string ScriptHost::pop_cg_command() {
+    if (!impl_) return {};
+    std::string cmd = std::move(impl_->cg_cmd);
+    impl_->cg_cmd.clear();
+    return cmd;
+}
+
+// ---- Voice Gallery commands -------------------------------------------------
+
+std::string ScriptHost::pop_voice_gallery_command() {
+    if (!impl_) return {};
+    std::string cmd = std::move(impl_->voice_gallery_cmd);
+    impl_->voice_gallery_cmd.clear();
+    return cmd;
+}
+
+// ---- Image layer commands ----------------------------------------------------
+
+std::string ScriptHost::pop_image_command() {
+    if (!impl_) return {};
+    std::string cmd = std::move(impl_->image_cmd);
+    impl_->image_cmd.clear();
+    return cmd;
+}
+
+// ---- Background animation commands -------------------------------------------
+
+std::string ScriptHost::pop_bg_anim_command() {
+    if (!impl_) return {};
+    std::string cmd = std::move(impl_->bg_anim_cmd);
+    impl_->bg_anim_cmd.clear();
+    return cmd;
+}
+
+// ---- Screen filter commands --------------------------------------------------
+
+std::string ScriptHost::pop_filter_command() {
+    if (!impl_) return {};
+    std::string cmd = std::move(impl_->filter_cmd);
+    impl_->filter_cmd.clear();
+    return cmd;
+}
+
+// ---- Notification commands ----------------------------------------------------
+
+std::string ScriptHost::pop_notify_command() {
+    if (!impl_) return {};
+    std::string cmd = std::move(impl_->notify_cmd);
+    impl_->notify_cmd.clear();
+    return cmd;
+}
+
+// ---- Visited label tracking --------------------------------------------------
+
+bool ScriptHost::is_label_visited(const std::string& label) const {
+    return impl_ && impl_->visited_labels_.count(label) > 0;
+}
+
+int ScriptHost::label_visit_count(const std::string& label) const {
+    if (!impl_) return 0;
+    auto it = impl_->label_visit_count_.find(label);
+    return (it != impl_->label_visit_count_.end()) ? it->second : 0;
 }
 
 }  // namespace sunset

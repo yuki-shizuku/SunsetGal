@@ -190,7 +190,7 @@ struct StreamingSound {
 class StreamCallback : public IXAudio2VoiceCallback {
 public:
     StreamCallback(StreamingSound* s) : sound_(s) {}
-    void STDMETHODCALLTYPE OnBufferEnd(void* pBufferContext) override {
+    void STDMETHODCALLTYPE OnBufferEnd(void*) override {
         if (!sound_) return;
         const int idx = sound_->current_buffer;
         sound_->fill_and_submit(idx);
@@ -368,7 +368,7 @@ bool AudioEngine::is_playing(SoundHandle h) const {
 // ---------------------------------------------------------------------------
 // Phase 5: streaming audio
 // ---------------------------------------------------------------------------
-SoundHandle AudioEngine::load_stream(const std::string& path, SoundType type) {
+SoundHandle AudioEngine::load_stream(const std::string& path, SoundType) {
     if (!impl_ || !impl_->xaudio) return kInvalidSound;
     auto& d = *impl_;
 

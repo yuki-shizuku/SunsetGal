@@ -23,6 +23,8 @@
 #include "ui_backlog.h"
 #include "crash_handler.h"
 
+#include "sunset/video/video_player.h"
+
 #include <Python.h>
 
 #include <windows.h>
@@ -162,6 +164,8 @@ struct Options {
     bool         has_bg_color = false;
     float        bg_color_r = 0.02f, bg_color_g = 0.03f, bg_color_b = 0.06f;
     int          text_speed = 0; // --text-speed <cps>
+    int          fps_cap   = 0;  // --fps <N> (0 = unlimited; default 60 when --novsync)
+    bool         fps_cap_overridden = false; // --fps N was explicitly passed
     bool         pause      = false; // --pause: start in the pause menu (shot verification)
     std::string  start_mode;         // --start-mode <save|load>: force-open the slot
                                      // picker so `--shot` can verify the thumbnail grid
@@ -297,6 +301,71 @@ struct Scene {
     // picker does not re-decode PNGs every frame.
     int       save_pending_slot = 0;
     std::unordered_map<int, sunset::TextureHandle> thumb_tex;
+
+    // Video playback (OP/ED).
+    sunset::TextureHandle video_tex = sunset::kInvalidTexture;
+    bool  video_playing = false;
+    int   video_w = 0;
+    int   video_h = 0;
+    double video_fps = 30.0;
+    double video_frame_timer = 0.0;
+
+    // ---- Image layers (independent of character slots) --------------------
+    // sg.image(name, path, x, y, w, h, z) adds/replaces a layer;
+    // sg.remove_image(name) hides it; sg.clear_images() removes all.
+    // Drawn in z-order (low z = background, high z = foreground).
+    struct ImageLayer {
+        std::string name;
+        std::string path;
+        sunset::TextureHandle tex = sunset::kInvalidTexture;
+        float x = 0.0f, y = 0.0f;   // 0..1 normalized position (top-left)
+        float w = 0.0f, h = 0.0f;   // 0..1 normalized size (0 = auto)
+        int z = 0;                   // layer depth (higher = on top)
+        bool visible = false;
+    };
+    std::vector<ImageLayer> image_layers;
+
+    // ---- Background animation (pan / zoom / Ken Burns) --------------------
+    struct BgAnimState {
+        // Pan: slide the background texture by (dx, dy) over duration seconds.
+        float pan_x = 0.0f, pan_y = 0.0f;
+        float pan_target_x = 0.0f, pan_target_y = 0.0f;
+        float pan_timer = 0.0f, pan_duration = 0.0f;
+        bool  pan_active = false;
+        // Zoom: scale the background texture over duration seconds.
+        float zoom_scale = 1.0f;
+        float zoom_target = 1.0f;
+        float zoom_timer = 0.0f, zoom_duration = 0.0f;
+        bool  zoom_active = false;
+    };
+    BgAnimState bg_anim;
+
+    // ---- Screen filter effects ---------------------------------------------
+    // sg.set_filter(type, intensity) changes the full-screen overlay.
+    // Types: "none", "grayscale", "sepia", "vignette".
+    enum class FilterType { None, Grayscale, Sepia, Vignette };
+    FilterType filter_type = FilterType::None;
+    float      filter_intensity = 1.0f;
+};
+
+// CG Gallery entry (viewed in the CG Gallery overlay).
+struct CgEntry {
+    std::string label;
+    std::string image;
+    bool unlocked = false;
+};
+
+// Music Room track entry.
+struct MusicTrack {
+    std::string label;
+    std::string path;
+};
+
+// Voice Gallery entry (voice clip for replay).
+struct VoiceEntry {
+    std::string label;
+    std::string path;
+    bool unlocked = false;
 };
 
 // Minimal JSON string lookup ("key": "value") — enough for sg_project.json.
@@ -963,6 +1032,50 @@ void handle_script_commands(ScriptHost& script, Renderer& ren,
             spdlog::error("[Runtime] failed to capture frame for screenshot");
         }
     }
+
+    // Video command (OP/ED playback).
+    std::string video_cmd = script.pop_video_command();
+    if (!video_cmd.empty()) {
+        if (video_cmd.substr(0, 5) == "play:") {
+            std::string vpath = video_cmd.substr(5);
+            // Resolve relative path against project root.
+            fs::path video_file = vpath;
+            if (!video_file.is_absolute()) {
+                video_file = project_root / vpath;
+            }
+            // Close any previous video.
+            if (scene.video_tex != sunset::kInvalidTexture) {
+                ren.release_texture(scene.video_tex);
+                scene.video_tex = sunset::kInvalidTexture;
+            }
+            sunset::video::close_video();
+
+            sunset::video::VideoInfo vinfo;
+            if (sunset::video::open_video(video_file.string(), vinfo)) {
+                // Create a black RGBA texture of the video's dimensions.
+                std::vector<std::uint8_t> black(
+                    static_cast<size_t>(vinfo.width) * vinfo.height * 4, 0);
+                scene.video_tex = ren.create_texture_rgba(
+                    vinfo.width, vinfo.height, black.data());
+                scene.video_w = vinfo.width;
+                scene.video_h = vinfo.height;
+                scene.video_fps = vinfo.fps;
+                scene.video_frame_timer = 0.0;
+                scene.video_playing = true;
+                spdlog::info("[Runtime] Video started: {} ({}x{} @ {:.2f} fps)",
+                             vpath, vinfo.width, vinfo.height, vinfo.fps);
+            } else {
+                spdlog::error("[Runtime] Failed to open video: {}", vpath);
+            }
+        } else if (video_cmd == "stop") {
+            sunset::video::close_video();
+            scene.video_playing = false;
+            if (scene.video_tex != sunset::kInvalidTexture) {
+                ren.release_texture(scene.video_tex);
+                scene.video_tex = sunset::kInvalidTexture;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,17 +1199,17 @@ TextureHandle make_dialogue_box(Renderer& ren, int w, int h, int corner,
             const int r1 = static_cast<int>(box_bg.r * 255.0f * 0.57f);
             const int g1 = static_cast<int>(box_bg.g * 255.0f * 0.57f);
             const int b1 = static_cast<int>(box_bg.b * 255.0f * 0.57f);
-            int rr = static_cast<int>(r0 + (r1 - r0) * bg_t);
+            int r_chan = static_cast<int>(r0 + (r1 - r0) * bg_t);
             int gg = static_cast<int>(g0 + (g1 - g0) * bg_t);
             int bb2 = static_cast<int>(b0 + (b1 - b0) * bg_t);
             // Soft inner top sheen: a thin lit band just under the top border.
             const float sheen = (edge_dist > 3)
                                    ? (std::max)(0.0f, 1.0f - static_cast<float>(y) / (h * 0.18f))
                                    : 0.0f;
-            rr = static_cast<int>(rr + (72 - rr) * sheen * 0.45f);
+            r_chan = static_cast<int>(r_chan + (72 - r_chan) * sheen * 0.45f);
             gg = static_cast<int>(gg + (66 - gg) * sheen * 0.45f);
             bb2 = static_cast<int>(bb2 + (112 - bb2) * sheen * 0.45f);
-            p[0] = static_cast<std::uint8_t>(rr);
+            p[0] = static_cast<std::uint8_t>(r_chan);
             p[1] = static_cast<std::uint8_t>(gg);
             p[2] = static_cast<std::uint8_t>(bb2);
             // Base alpha (more translucent for a floating, glassy look).
@@ -2001,16 +2114,25 @@ void draw_settings_overlay(Renderer& ren, ResourceArchive& res, const Scene& s,
         if (L.y + L.half_h < static_cast<float>(h) * 0.30f) continue;  // above the list top
         draw_row(i);
     }
-    // Bottom hint: controls help.
+    // Scrollbar: vertical track + draggable thumb.
     {
-        const std::string hint = ui.get("settings.hint");
-        if (!hint.empty()) {
-            const float hp = 22.0f * F;
-            const float hw = ren.text_width(s.font, hint.c_str(), hp);
-            const float hcx = tabW + (static_cast<float>(w) - tabW) * 0.5f;
-            ren.draw_text(s.font, hint.c_str(), hcx - hw / 2.0f,
-                          static_cast<float>(h) * 0.90f, hp,
-                          Color::rgba(ink.r, ink.g, ink.b, 0.6f));
+        const float sb_x = static_cast<float>(w) - 18.0f * F;
+        const float sb_y = static_cast<float>(h) * 0.30f;
+        const float sb_h = static_cast<float>(h) * 0.70f - 24.0f * F;
+        const float sb_w = 6.0f * F;
+        const int s_rows = fullscreen_enabled ? 12 : 11;
+        const float s_avail = static_cast<float>(h) * 0.70f - 24.0f * F;
+        const int s_maxvis = (std::max)(1, (int)((s_avail / (56.0f * F)) + 1.0f));
+        const int s_maxscroll = (std::max)(0, s_rows - s_maxvis);
+        // Track.
+        ren.draw_rect(sb_x, sb_y, sb_w, sb_h,
+                      Color::rgba(ink.r, ink.g, ink.b, 0.10f));
+        // Thumb.
+        if (s_maxscroll > 0) {
+            const float thumb_h = (std::max)(20.0f * F, sb_h * static_cast<float>(s_maxvis) / static_cast<float>(s_rows));
+            const float thumb_y = sb_y + (sb_h - thumb_h) * static_cast<float>(settings_scroll) / static_cast<float>(s_maxscroll);
+            ren.draw_rect(sb_x, thumb_y, sb_w, thumb_h,
+                          Color::rgba(ink.r, ink.g, ink.b, 0.35f));
         }
     }
     // Left side-tab bar (Save / Load / Settings) — drawn last so it stays on top.
@@ -2045,8 +2167,7 @@ void draw_slot_grid(Renderer& ren, ResourceArchive& res, Scene& s, const fs::pat
                       sunset_runtime::kSlotsPerPage;
     // Mouse hover (purely cosmetic): which local card the cursor is over.
     const int hover_local = (mx >= 0)
-        ? sunset_runtime::load_slot_grid_at(static_cast<float>(mx),
-                                             static_cast<float>(my), w, h, F, page, tabW)
+        ? sunset_runtime::load_slot_grid_at(mx, my, w, h, F, page, tabW)
         : -1;
     // Title
     {
@@ -2508,6 +2629,260 @@ void utf8_cp_offsets(const std::string& s, std::vector<size_t>& out) {
     if (out.back() != n) out.push_back(n);
 }
 
+// Draw the auto/skip mode indicator in the top-right corner of the story.
+static void draw_auto_skip_indicator(Renderer& ren, const Scene& s,
+                                     bool auto_mode, int skip_mode,
+                                     int w, float F) {
+    if (s.font == sunset::kInvalidFont) return;
+    if (!auto_mode && skip_mode == 0) return;
+    const float hp = 24.0f * F;
+    const std::string text = auto_mode ? "AUTO" : "SKIP";
+    const Color col = auto_mode
+        ? Color::rgba(0.3f, 0.8f, 1.0f, 0.85f)  // cyan for auto
+        : Color::rgba(1.0f, 0.7f, 0.2f, 0.85f);  // orange for skip
+    const float tw = ren.text_width(s.font, text.c_str(), hp);
+    const float x = static_cast<float>(w) - tw - 20.0f * F;
+    const float y = 12.0f * F;
+    // Soft background pill.
+    const float pill_w = tw + 20.0f * F;
+    const float pill_h = hp + 8.0f * F;
+    ren.draw_rect(x - 8.0f * F, y - 2.0f * F, pill_w, pill_h,
+                  Color::rgba(0.0f, 0.0f, 0.0f, 0.45f));
+    ren.draw_text(s.font, text.c_str(), x, y + 2.0f * F, hp, col);
+}
+
+// CG Gallery overlay: a grid of thumbnails with lock/unlock state.
+static void draw_cg_gallery(Renderer& ren, ResourceArchive& res, Scene& s,
+                            const std::vector<CgEntry>& cg_list,
+                            int cursor, int scroll,
+                            int w, int h, float F, bool fullscreen_view) {
+    const Color gold = Color::rgb(1.0f, 0.86f, 0.55f);
+    // Dark background.
+    ren.draw_rect(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h),
+                  Color::rgba(0.05f, 0.05f, 0.12f, 0.95f));
+    if (s.font == sunset::kInvalidFont) return;
+    // Title.
+    {
+        const std::string t = "CG Gallery";
+        const float ttlp = 40.0f * F;
+        const float tw = ren.text_width(s.font, t.c_str(), ttlp);
+        ren.draw_text(s.font, t.c_str(), (static_cast<float>(w) - tw) / 2.0f,
+                      static_cast<float>(h) * 0.06f, ttlp, gold);
+    }
+    if (cg_list.empty()) {
+        const std::string empty = "暂无 CG";
+        const float ep = 22.0f * F;
+        const float ew = ren.text_width(s.font, empty.c_str(), ep);
+        ren.draw_text(s.font, empty.c_str(), (static_cast<float>(w) - ew) / 2.0f,
+                      static_cast<float>(h) * 0.5f, ep,
+                      Color::rgba(1.0f, 1.0f, 1.0f, 0.5f));
+        return;
+    }
+    const int cols = 4;
+    const float cell_w = static_cast<float>(w) * 0.20f;
+    const float cell_h = cell_w * 0.5625f;  // 16:9
+    const float gap_x = static_cast<float>(w) * 0.04f;
+    const float gap_y = 16.0f * F;
+    const float grid_x = (static_cast<float>(w) - cols * cell_w - (cols - 1) * gap_x) / 2.0f;
+    const float grid_y = static_cast<float>(h) * 0.12f;
+    for (int i = scroll; i < static_cast<int>(cg_list.size()); ++i) {
+        const int col = (i - scroll) % cols;
+        const int row = (i - scroll) / cols;
+        const float cx = grid_x + col * (cell_w + gap_x);
+        const float cy = grid_y + row * (cell_h + gap_y);
+        if (cy + cell_h > static_cast<float>(h) * 0.90f) break;
+        const bool sel = (i == cursor);
+        const auto& e = cg_list[i];
+        // Thumbnail or locked placeholder.
+        if (e.unlocked) {
+            TextureHandle tex = sunset::kInvalidTexture;
+            static std::string last_cg;
+            static TextureHandle cached_tex = sunset::kInvalidTexture;
+            if (!e.image.empty()) {
+                tex = load_cached(ren, res, cached_tex, e.image, last_cg);
+            }
+            if (tex != sunset::kInvalidTexture) {
+                ren.draw_texture(tex, cx, cy, cell_w, cell_h);
+            } else {
+                ren.draw_rect(cx, cy, cell_w, cell_h,
+                              Color::rgba(0.15f, 0.15f, 0.25f, 0.8f));
+            }
+        } else {
+            // Locked: dark rectangle with a lock icon.
+            ren.draw_rect(cx, cy, cell_w, cell_h,
+                          Color::rgba(0.08f, 0.08f, 0.15f, 0.9f));
+            const std::string lock = "\xF0\x9F\x94\x92";  // lock emoji
+            const float lp = 32.0f * F;
+            const float lw = ren.text_width(s.font, lock.c_str(), lp);
+            ren.draw_text(s.font, lock.c_str(), cx + (cell_w - lw) / 2.0f,
+                          cy + (cell_h - lp * 0.72f) / 2.0f, lp,
+                          Color::rgba(0.5f, 0.5f, 0.6f, 0.6f));
+        }
+        // Selection border.
+        if (sel) {
+            ren.draw_rect(cx - 2.0f * F, cy - 2.0f * F,
+                          cell_w + 4.0f * F, cell_h + 4.0f * F, gold);
+        }
+        // Label below the cell.
+        const float lvp = 18.0f * F;
+        const float lw = ren.text_width(s.font, e.label.c_str(), lvp);
+        ren.draw_text(s.font, e.label.c_str(), cx + (cell_w - lw) / 2.0f,
+                      cy + cell_h + 4.0f * F, lvp,
+                      sel ? gold : Color::rgba(1.0f, 1.0f, 1.0f, 0.7f));
+    }
+    // Hint.
+    const std::string hint = "点击查看  Esc 返回";
+    const float hp = 20.0f * F;
+    const float hw = ren.text_width(s.font, hint.c_str(), hp);
+    ren.draw_text(s.font, hint.c_str(), (static_cast<float>(w) - hw) / 2.0f,
+                  static_cast<float>(h) * 0.94f, hp,
+                  Color::rgba(1.0f, 1.0f, 1.0f, 0.5f));
+}
+
+// Music Room overlay: a list of tracks with play/stop controls.
+static void draw_music_room(Renderer& ren, const Scene& s,
+                            const std::vector<MusicTrack>& music_list,
+                            int cursor, int scroll,
+                            bool playing, bool paused, float progress,
+                            int w, int h, float F) {
+    const Color gold = Color::rgb(1.0f, 0.86f, 0.55f);
+    ren.draw_rect(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h),
+                  Color::rgba(0.05f, 0.05f, 0.12f, 0.95f));
+    if (s.font == sunset::kInvalidFont) return;
+    // Title.
+    {
+        const std::string t = "Music Room";
+        const float ttlp = 40.0f * F;
+        const float tw = ren.text_width(s.font, t.c_str(), ttlp);
+        ren.draw_text(s.font, t.c_str(), (static_cast<float>(w) - tw) / 2.0f,
+                      static_cast<float>(h) * 0.06f, ttlp, gold);
+    }
+    if (music_list.empty()) {
+        const std::string empty = "暂无音乐";
+        const float ep = 22.0f * F;
+        const float ew = ren.text_width(s.font, empty.c_str(), ep);
+        ren.draw_text(s.font, empty.c_str(), (static_cast<float>(w) - ew) / 2.0f,
+                      static_cast<float>(h) * 0.5f, ep,
+                      Color::rgba(1.0f, 1.0f, 1.0f, 0.5f));
+        return;
+    }
+    const float list_x = static_cast<float>(w) * 0.10f;
+    const float list_w = static_cast<float>(w) * 0.65f;
+    const float row_h = 44.0f * F;
+    const float start_y = static_cast<float>(h) * 0.14f;
+    const int n = static_cast<int>(music_list.size());
+    for (int i = scroll; i < n; ++i) {
+        const float y = start_y + (i - scroll) * row_h;
+        if (y + row_h > static_cast<float>(h) * 0.85f) break;
+        const bool sel = (i == cursor);
+        const bool is_playing = (playing && sel);
+        // Row background.
+        if (sel) {
+            ren.draw_rect(list_x, y, list_w, row_h,
+                          Color::rgba(gold.r, gold.g, gold.b, 0.12f));
+        }
+        // Play indicator.
+        const std::string play_mark = is_playing ? "\u25B6 " : "  ";
+        const float lp = 22.0f * F;
+        const float lw = ren.text_width(s.font, (play_mark + music_list[i].label).c_str(), lp);
+        ren.draw_text(s.font, (play_mark + music_list[i].label).c_str(),
+                      list_x, y + (row_h - lp * 0.72f) / 2.0f, lp,
+                      is_playing ? gold
+                                 : (sel ? Color::kWhite
+                                        : Color::rgba(1.0f, 1.0f, 1.0f, 0.8f)));
+    }
+    // Progress bar for the currently playing track.
+    if (playing && cursor >= 0 && cursor < n) {
+        const float pb_x = static_cast<float>(w) * 0.10f;
+        const float pb_y = static_cast<float>(h) * 0.86f;
+        const float pb_w = static_cast<float>(w) * 0.65f;
+        const float pb_h = 6.0f * F;
+        // Track.
+        ren.draw_rect(pb_x, pb_y, pb_w, pb_h,
+                      Color::rgba(1.0f, 1.0f, 1.0f, 0.15f));
+        // Fill.
+        if (progress > 0.0f) {
+            ren.draw_rect(pb_x, pb_y, pb_w * progress, pb_h, gold);
+        }
+        // Now-playing label.
+        const std::string now = "\u25B6 " + music_list[cursor].label;
+        const float np = 20.0f * F;
+        const float nw = ren.text_width(s.font, now.c_str(), np);
+        ren.draw_text(s.font, now.c_str(), (static_cast<float>(w) - nw) / 2.0f,
+                      pb_y + pb_h + 8.0f * F, np, gold);
+    }
+    // Hint.
+    const std::string hint = "点击播放  Esc 返回";
+    const float hp = 20.0f * F;
+    const float hw = ren.text_width(s.font, hint.c_str(), hp);
+    ren.draw_text(s.font, hint.c_str(), (static_cast<float>(w) - hw) / 2.0f,
+                  static_cast<float>(h) * 0.94f, hp,
+                  Color::rgba(1.0f, 1.0f, 1.0f, 0.5f));
+}
+
+static void draw_voice_gallery(Renderer& ren, const Scene& s,
+                               const std::vector<VoiceEntry>& voice_list,
+                               int cursor, int scroll,
+                               int playing_index,
+                               int w, int h, float F) {
+    const Color gold = Color::rgb(1.0f, 0.86f, 0.55f);
+    ren.draw_rect(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h),
+                  Color::rgba(0.05f, 0.05f, 0.12f, 0.95f));
+    if (s.font == sunset::kInvalidFont) return;
+    // Title.
+    {
+        const std::string t = "Voice Gallery";
+        const float ttlp = 40.0f * F;
+        const float tw = ren.text_width(s.font, t.c_str(), ttlp);
+        ren.draw_text(s.font, t.c_str(), (static_cast<float>(w) - tw) / 2.0f,
+                      static_cast<float>(h) * 0.06f, ttlp, gold);
+    }
+    if (voice_list.empty()) {
+        const std::string empty = "暂无语音";
+        const float ep = 22.0f * F;
+        const float ew = ren.text_width(s.font, empty.c_str(), ep);
+        ren.draw_text(s.font, empty.c_str(), (static_cast<float>(w) - ew) / 2.0f,
+                      static_cast<float>(h) * 0.5f, ep,
+                      Color::rgba(1.0f, 1.0f, 1.0f, 0.5f));
+        return;
+    }
+    const float list_x = static_cast<float>(w) * 0.10f;
+    const float list_w = static_cast<float>(w) * 0.65f;
+    const float row_h = 44.0f * F;
+    const float start_y = static_cast<float>(h) * 0.14f;
+    const int n = static_cast<int>(voice_list.size());
+    for (int i = scroll; i < n; ++i) {
+        const float y = start_y + (i - scroll) * row_h;
+        if (y + row_h > static_cast<float>(h) * 0.85f) break;
+        const bool sel = (i == cursor);
+        const bool is_playing = (playing_index == i);
+        const bool locked = !voice_list[i].unlocked;
+        // Row background.
+        if (sel) {
+            ren.draw_rect(list_x, y, list_w, row_h,
+                          Color::rgba(gold.r, gold.g, gold.b, 0.12f));
+        }
+        // Lock/unlock indicator.
+        const std::string mark = locked ? "[LOCKED] " : (is_playing ? "\u25B6 " : "  ");
+        const float lp = 22.0f * F;
+        const float lw = ren.text_width(s.font, (mark + voice_list[i].label).c_str(), lp);
+        const Color text_col = locked
+            ? Color::rgba(0.5f, 0.5f, 0.5f, 0.5f)
+            : (is_playing ? gold
+                          : (sel ? Color::kWhite
+                                 : Color::rgba(1.0f, 1.0f, 1.0f, 0.8f)));
+        ren.draw_text(s.font, (mark + voice_list[i].label).c_str(),
+                      list_x, y + (row_h - lp * 0.72f) / 2.0f, lp, text_col);
+    }
+    // Hint.
+    const std::string hint = "点击播放语音  Esc 返回";
+    const float hp = 20.0f * F;
+    const float hw = ren.text_width(s.font, hint.c_str(), hp);
+    ren.draw_text(s.font, hint.c_str(), (static_cast<float>(w) - hw) / 2.0f,
+                  static_cast<float>(h) * 0.94f, hp,
+                  Color::rgba(1.0f, 1.0f, 1.0f, 0.5f));
+}
+
 void draw_scene(Renderer& ren, ResourceArchive& res, Scene& s,
                 ScriptHost& script, int w, int h,
                 float dt, float stream_cps, bool frozen = false) {
@@ -2536,6 +2911,17 @@ void draw_scene(Renderer& ren, ResourceArchive& res, Scene& s,
     const float tag_h      = 38.0f  * F;
 
     // Background (script-driven with procedural fallback).
+    // Apply background animation (pan/zoom) transform.
+    const float bg_zoom = s.bg_anim.zoom_active ? s.bg_anim.zoom_scale : 1.0f;
+    const float bg_pan_x = s.bg_anim.pan_active ? s.bg_anim.pan_x : 0.0f;
+    const float bg_pan_y = s.bg_anim.pan_active ? s.bg_anim.pan_y : 0.0f;
+    const float bg_zw = static_cast<float>(w) * bg_zoom;
+    const float bg_zh = static_cast<float>(h) * bg_zoom;
+    const float bg_ox = (bg_zw - static_cast<float>(w)) * bg_pan_x * 0.5f;
+    const float bg_oy = (bg_zh - static_cast<float>(h)) * bg_pan_y * 0.5f;
+    const float bg_draw_x = shx - bg_ox;
+    const float bg_draw_y = shy - bg_oy;
+
     if (script.fade_crossfade()) {
         // True crossfade: the OLD background fades out while the NEW one
         // fades in (no black flash). Both are cached independently so each
@@ -2555,13 +2941,11 @@ void draw_scene(Renderer& ren, ResourceArchive& res, Scene& s,
         }
         // Old at (1 - t), then new at t on top — a real dissolve.
         if (prev != sunset::kInvalidTexture) {
-            ren.draw_texture(prev, shx, shy, static_cast<float>(w),
-                            static_cast<float>(h),
+            ren.draw_texture(prev, bg_draw_x, bg_draw_y, bg_zw, bg_zh,
                             Color::rgba(1.0f, 1.0f, 1.0f, 1.0f - t));
         }
         if (nw != sunset::kInvalidTexture) {
-            ren.draw_texture(nw, shx, shy, static_cast<float>(w),
-                            static_cast<float>(h),
+            ren.draw_texture(nw, bg_draw_x, bg_draw_y, bg_zw, bg_zh,
                             Color::rgba(1.0f, 1.0f, 1.0f, t));
         }
     } else {
@@ -2575,7 +2959,45 @@ void draw_scene(Renderer& ren, ResourceArchive& res, Scene& s,
         } else {
             s.bg = bg;
         }
-        ren.draw_texture(bg, shx, shy, static_cast<float>(w), static_cast<float>(h));
+        ren.draw_texture(bg, bg_draw_x, bg_draw_y, bg_zw, bg_zh);
+    }
+
+    // ---- Image layers (drawn in z-order, above bg, below characters) -------
+    {
+        // Sort layers by z ascending.
+        auto sorted = s.image_layers;
+        std::sort(sorted.begin(), sorted.end(),
+            [](const auto& a, const auto& b) { return a.z < b.z; });
+        for (auto& layer : sorted) {
+            if (!layer.visible || layer.path.empty()) continue;
+            // Load texture if needed.
+            TextureHandle tex = layer.tex;
+            if (tex == sunset::kInvalidTexture) {
+                auto data = res.read(layer.path);
+                if (data) {
+                    tex = ren.load_texture_mem(data->data(), data->size());
+                    if (tex != sunset::kInvalidTexture) {
+                        // Update the cached texture in the scene (using name lookup).
+                        for (auto& sl : s.image_layers) {
+                            if (sl.name == layer.name) { sl.tex = tex; break; }
+                        }
+                    }
+                }
+            }
+            if (tex == sunset::kInvalidTexture) continue;
+            // Compute position and size. w/h = 0 means auto-size from texture.
+            const float lx = layer.x * static_cast<float>(w) + shx;
+            const float ly = layer.y * static_cast<float>(h) + shy;
+            float lw = layer.w * static_cast<float>(w);
+            float lh = layer.h * static_cast<float>(h);
+            if (lw <= 0.0f || lh <= 0.0f) {
+                // Auto-size: use texture's native size (rendered at 1:1 pixel).
+                // Since we don't have a texture size query, use a reasonable default.
+                lw = static_cast<float>(w) * 0.5f;
+                lh = static_cast<float>(h) * 0.5f;
+            }
+            ren.draw_texture(tex, lx, ly, lw, lh);
+        }
     }
 
     // Title bar with gradient overlay (height scales with the UI scale).
@@ -2964,6 +3386,9 @@ int main(int argc, char** argv) {
             opt.debug = true;       // show the debug HUD overlay (also toggle live with F3)
         } else if (a == "--no-audio") {
             opt.no_audio = true;    // silence BGM / SFX / voice
+        } else if (a == "--fps" && i + 1 < argc) {
+            opt.fps_cap = std::atoi(argv[++i]);
+            opt.fps_cap_overridden = true;
         } else if (a == "--trace") {
             opt.trace = true;       // log every script step to the console
         } else if (a == "--log-level" && i + 1 < argc) {
@@ -2972,7 +3397,7 @@ int main(int argc, char** argv) {
             opt.log_level = "debug";   // shorthand for --log-level debug
         } else if (a == "--help" || a == "-h") {
             printf("Usage: run.exe [project_dir] [--shot out.png] [--frames N] "
-                   "[--title T] [--novsync] [--width W] [--height H] "
+                   "[--title T] [--novsync] [--fps N] [--width W] [--height H] "
                    "[--font path.ttf] [--font-size px] "
                    "[--bg-color R,G,B] [--text-speed cps] [--pause]\n"
                    "  Window:\n"
@@ -2980,6 +3405,9 @@ int main(int argc, char** argv) {
                    "    --windowed          Start windowed (beats window.fullscreen).\n"
                    "                       Players can toggle at runtime with F11 unless the author\n"
                    "                       disables it via \"keys.fullscreen\": \"\" in sg_project.json.\n"
+                   "    --novsync           Disable vsync (uses --fps 60 by default to spare CPU).\n"
+                   "    --fps N             Cap frame rate to N FPS (0 = unlimited; default 60 when\n"
+                   "                       --novsync, unlimited when vsync is on).\n"
                    "  Slot picker:\n"
                    "    --start-mode save|load|settings  Force-open the save/load picker or\n"
                    "                             Settings overlay (use with --shot to verify).\n"
@@ -3168,6 +3596,9 @@ int main(int argc, char** argv) {
     cfg.width       = opt.win_w > 0 ? opt.win_w : 1280;
     cfg.height      = opt.win_h > 0 ? opt.win_h : 720;
     cfg.vsync       = opt.vsync;
+    // When vsync is off, default to a 60fps cap to prevent 100% CPU usage.
+    // The user can override with --fps 0 (unlimited) or --fps N (custom cap).
+    if (!opt.vsync && !opt.fps_cap_overridden) opt.fps_cap = 60;
     // Initial fullscreen precedence: CLI flag > author "window.fullscreen" >
     // the player's persisted choice (save/settings.json) > default (windowed).
     // An explicit author config wins over the persisted value so the author's
@@ -3285,11 +3716,12 @@ int main(int argc, char** argv) {
     };
     apply_visual_filters();
 
-    enum class RunMode { MainPage, Story, Settings, LoadSlots, Pause, SaveSlots, Backlog };
+    enum class RunMode { MainPage, Story, Settings, LoadSlots, Pause, SaveSlots, Backlog, CG, Music, Voice };
     RunMode mode = (mp.loaded && !mp.buttons.empty()) ? RunMode::MainPage : RunMode::Story;
     int mp_settings_cursor = 0;  // which setting field is selected
     int mp_settings_scroll = 0;  // settings-list scroll offset (keeps tall panels on-screen)
     bool mp_settings_dragging = false;  // slider drag in progress on the selected field
+    bool mp_settings_scroll_dragging = false;  // scrollbar drag in progress
     bool mp_num_entry = false;    // numeric-entry mode for the selected continuous field
     std::string mp_num_buf;       // digits typed during numeric entry (drag slider + numeric input)
     int mp_slot_cursor = 0;      // which save slot is highlighted
@@ -3314,6 +3746,41 @@ int main(int argc, char** argv) {
     bool hover_active = true;
     int  last_mx = app.window().mouse_x();
     int  last_my = app.window().mouse_y();
+
+    // Auto mode state.
+    bool auto_mode = false;
+    float auto_timer = 0.0f;
+    float auto_delay = 2.5f;  // seconds after stream done before auto-advance
+
+    // CG Gallery state.
+    std::vector<CgEntry> cg_list;
+    int cg_cursor = 0;
+    int cg_scroll = 0;
+    bool cg_fullscreen = false;  // true = show selected CG fullscreen
+    TextureHandle cg_view_tex = sunset::kInvalidTexture;
+    TextureHandle cg_fullscreen_tex = sunset::kInvalidTexture;
+    std::string cg_fullscreen_last;
+
+    // Music Room state.
+    std::vector<MusicTrack> music_list;
+    int music_cursor = 0;
+    int music_scroll = 0;
+    bool music_playing = false;
+    bool music_paused = false;
+    int music_current_index = -1;  // index of the currently playing track, -1 = none
+    SoundHandle music_bgm_handle = sunset::kInvalidSound;
+    float music_progress = 0.0f;
+
+    // Right-click quick menu (shown during Story mode).
+    bool quick_menu = false;
+
+    // Voice Gallery state.
+    std::vector<VoiceEntry> voice_list;
+    int voice_cursor = 0;
+    int voice_scroll = 0;
+    SoundHandle voice_play_handle = sunset::kInvalidSound;  // currently playing voice
+    int voice_playing_index = -1;  // index of the playing voice, -1 = none
+
     // Where Settings / LoadSlots / SaveSlots return when the user presses Esc.
     // From the main page they go back to the main page; from the pause menu
     // they go back to the pause menu (the pause stays "open" underneath).
@@ -3522,6 +3989,7 @@ int main(int argc, char** argv) {
     bool fullscreen_key_was_down = false;  // edge-detect F11 toggle (author-config key)
     float  ema_fps      = 60.0f;     // smoothed FPS for the debug HUD
     auto prev_frame_t   = std::chrono::steady_clock::now();
+    auto last_frame_end = prev_frame_t; // frame limiter: when the last frame finished
     while (!app.window().should_close()) {
         app.window().poll_events();
         // If WM_CLOSE was processed during poll_events, exit immediately.
@@ -3532,7 +4000,6 @@ int main(int argc, char** argv) {
         script.set_window_size(app.window().width(), app.window().height());
 
         if (frames < 5) spdlog::info("[Frame] begin frame={}", frames);
-        try {
         // Phase 6: handle audio commands from the script.
         handle_audio_commands(app.audio(), res, scene, script, !opt.no_audio);
         // Phase 7: handle enhanced API commands (font, window title, etc.).
@@ -3541,6 +4008,12 @@ int main(int argc, char** argv) {
         // Input: main-page navigation OR dialogue / menu advance.
         int mx = 0, my = 0;
         const bool clicked = app.window().pop_click(mx, my);
+        int rmx = 0, rmy = 0;
+        const bool right_clicked = app.window().pop_right_click(rmx, rmy);
+        // In story mode, right-click toggles the quick menu.
+        if (right_clicked && mode == RunMode::Story) {
+            quick_menu = !quick_menu;
+        }
 
         // Last-input-device priority: mouse motion (or a parked hover) drives
         // the highlighted item; any navigation-key press yields to the
@@ -3654,7 +4127,8 @@ int main(int argc, char** argv) {
                         if (has_py && act.empty()) {
                             confirmed = false;  // custom handler done; stay
                         } else if (act == "quit" || act == "start" ||
-                            (act != "settings" && act != "load" && act != "continue")) {
+                            (act != "settings" && act != "load" && act != "continue" &&
+                             act != "cg" && act != "music")) {
                             mp_pending_action = act;
                             mp_leaving = true;
                         } else if (act == "settings") {
@@ -3672,6 +4146,12 @@ int main(int argc, char** argv) {
                             } else {
                                 spdlog::info("[MainPage] no save slot to continue from");
                             }
+                        } else if (act == "cg") {
+                            mode = RunMode::CG;
+                        } else if (act == "music") {
+                            mode = RunMode::Music;
+                        } else if (act == "voice") {
+                            mode = RunMode::Voice;
                         }
                     }
                 }
@@ -3783,14 +4263,15 @@ int main(int argc, char** argv) {
                     static_cast<float>(mx), static_cast<float>(my),
                     app.window().height(), scene.ui_scale);
                 if (tab == 0 && save_enabled && mode != RunMode::SaveSlots) {
-                    mp_settings_dragging = false; mp_num_entry = false; mp_num_buf.clear();
+                    mp_settings_dragging = false; mp_settings_scroll_dragging = false; mp_num_entry = false; mp_num_buf.clear();
                     save_slot_cursor = 0; mode = RunMode::SaveSlots;
                 } else if (tab == 1 && mode != RunMode::LoadSlots) {
-                    mp_settings_dragging = false; mp_num_entry = false; mp_num_buf.clear();
+                    mp_settings_dragging = false; mp_settings_scroll_dragging = false; mp_num_entry = false; mp_num_buf.clear();
                     mp_slot_cursor = 0; mode = RunMode::LoadSlots;
                 } else {
                     const int row = settings_row_at(mx, my, kW, kH, kF, fullscreen_enabled, mp_settings_scroll);
                     if (row >= 0) {
+                        mp_settings_scroll_dragging = false;
                         mp_settings_cursor = row;
                         mp_num_entry = false; mp_num_buf.clear();
                         if (row == 4) {               // language: ‹ / › halves cycle
@@ -3836,6 +4317,46 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Scrollbar: click on the track to jump to a position.
+            // We check the scrollbar area after the normal row click so that
+            // a click on a row that also overlaps the scrollbar area is treated
+            // as a row click (the scrollbar is narrower).
+            if (clicked && !mp_settings_scroll_dragging) {
+                const float sb_x = static_cast<float>(kW) - 18.0f * kF;
+                const float sb_y = static_cast<float>(kH) * 0.30f;
+                const float sb_h = static_cast<float>(kH) * 0.70f - 24.0f * kF;
+                const float sb_w = 6.0f * kF;
+                const int s_rows = fullscreen_enabled ? 12 : 11;
+                const float s_avail = static_cast<float>(kH) * 0.70f - 24.0f * kF;
+                const int s_maxvis = (std::max)(1, (int)((s_avail / (56.0f * kF)) + 1.0f));
+                const int s_maxscroll = (std::max)(0, s_rows - s_maxvis);
+                if (mx >= sb_x - 4.0f * kF && mx <= sb_x + sb_w + 4.0f * kF &&
+                    my >= sb_y && my <= sb_y + sb_h && s_maxscroll > 0) {
+                    const float frac = (static_cast<float>(my) - sb_y) / sb_h;
+                    mp_settings_scroll = static_cast<int>(frac * s_maxscroll + 0.5f);
+                    mp_settings_scroll = (std::max)(0, (std::min)(mp_settings_scroll, s_maxscroll));
+                    mp_settings_scroll_dragging = true;
+                }
+            }
+            // Scrollbar drag continuation.
+            if (mp_settings_scroll_dragging) {
+                if (app.window().is_mouse_down()) {
+                    const float sb_y = static_cast<float>(kH) * 0.30f;
+                    const float sb_h = static_cast<float>(kH) * 0.70f - 24.0f * kF;
+                    const int s_rows = fullscreen_enabled ? 12 : 11;
+                    const float s_avail = static_cast<float>(kH) * 0.70f - 24.0f * kF;
+                    const int s_maxvis = (std::max)(1, (int)((s_avail / (56.0f * kF)) + 1.0f));
+                    const int s_maxscroll = (std::max)(0, s_rows - s_maxvis);
+                    if (s_maxscroll > 0) {
+                        const float frac = (static_cast<float>(app.window().mouse_y()) - sb_y) / sb_h;
+                        mp_settings_scroll = static_cast<int>(frac * s_maxscroll + 0.5f);
+                        mp_settings_scroll = (std::max)(0, (std::min)(mp_settings_scroll, s_maxscroll));
+                    }
+                } else {
+                    mp_settings_scroll_dragging = false;
+                }
+            }
+
             // Drag continuation: while the button is held, map the pointer x to
             // a value on the track (y is ignored so the drag stays smooth).
             if (mp_settings_dragging && mp_settings_cursor <= 3) {
@@ -3873,13 +4394,6 @@ int main(int argc, char** argv) {
                     mp_settings_scroll = mp_settings_cursor - s_maxvis + 1;
                 mp_settings_scroll = (std::max)(0, (std::min)(mp_settings_scroll, s_maxscroll));
             }
-            if (kb(key_bindings.up) && mp_settings_cursor > 0) {
-                mp_settings_cursor--; mp_num_entry = false; mp_num_buf.clear();
-            }
-            if (kb(key_bindings.down) && mp_settings_cursor < (fullscreen_enabled ? 11 : 10)) {
-                mp_settings_cursor++; mp_num_entry = false; mp_num_buf.clear();
-            }
-
             // Numeric entry for the continuous fields (drag slider + numeric input).
             // Type digits to replace the value, '.' for decimals, Enter commits,
             // Backspace deletes, Esc cancels. Left/right are ignored while typing.
@@ -4338,7 +4852,325 @@ int main(int argc, char** argv) {
                     mode = RunMode::Story;
                 }
             }
+        } else if (mode == RunMode::CG) {
+            // CG Gallery: ↑↓←→ navigate the grid, Enter/click to view
+            // fullscreen, Esc to return. Mouse wheel scrolls the grid.
+            const int cols = 4;
+            const int wn = app.window().consume_wheel();
+            if (wn != 0 && !cg_list.empty()) {
+                if (wn > 0) {
+                    cg_scroll = (std::min)(cg_scroll + wn,
+                                           (std::max)(0, static_cast<int>(cg_list.size()) - cols * 4));
+                } else {
+                    cg_scroll = (std::max)(0, cg_scroll + wn);
+                }
+                if (cg_cursor < cg_scroll) cg_cursor = cg_scroll;
+            }
+            if (kb(key_bindings.cancel)) {
+                mode = RunMode::MainPage;
+            }
+            if (kb(key_bindings.right)) {
+                if (cg_cursor + 1 < static_cast<int>(cg_list.size())) ++cg_cursor;
+            }
+            if (kb(key_bindings.left)) {
+                if (cg_cursor > 0) --cg_cursor;
+            }
+            if (kb(key_bindings.down)) {
+                const int next = cg_cursor + cols;
+                if (next < static_cast<int>(cg_list.size())) cg_cursor = next;
+            }
+            if (kb(key_bindings.up)) {
+                const int prev = cg_cursor - cols;
+                if (prev >= 0) cg_cursor = prev;
+            }
+            // Ensure cursor is in the visible window.
+            if (cg_cursor < cg_scroll) cg_scroll = cg_cursor;
+            {
+                const int max_visible_rows = 4;
+                if (cg_cursor >= cg_scroll + cols * max_visible_rows)
+                    cg_scroll = cg_cursor - cols * (max_visible_rows - 1);
+            }
+            // Hover: mouse over a thumbnail selects it.
+            {
+                const float F = scene.ui_scale;
+                const float cell_w = static_cast<float>(ren.width()) * 0.20f;
+                const float cell_h = cell_w * 0.5625f;
+                const float gap_x = static_cast<float>(ren.width()) * 0.04f;
+                const float gap_y = 16.0f * F;
+                const float grid_x = (static_cast<float>(ren.width()) - cols * cell_w - (cols - 1) * gap_x) / 2.0f;
+                const float grid_y = static_cast<float>(ren.height()) * 0.12f;
+                const float hx = app.window().mouse_x();
+                const float hy = app.window().mouse_y();
+                for (int i = cg_scroll; i < static_cast<int>(cg_list.size()); ++i) {
+                    const int col = (i - cg_scroll) % cols;
+                    const int row = (i - cg_scroll) / cols;
+                    const float cx = grid_x + col * (cell_w + gap_x);
+                    const float cy = grid_y + row * (cell_h + gap_y);
+                    if (cy + cell_h > static_cast<float>(ren.height()) * 0.90f) break;
+                    if (hx >= cx && hx <= cx + cell_w && hy >= cy && hy <= cy + cell_h + 4.0f * F + 18.0f * F * 0.72f) {
+                        if (hover_active) cg_cursor = i;
+                        break;
+                    }
+                }
+            }
+            // In fullscreen view, click or Esc returns to the grid.
+            if (cg_fullscreen && (kb(key_bindings.cancel) || clicked)) {
+                cg_fullscreen = false;
+            } else if (clicked && cg_cursor >= 0 && cg_cursor < static_cast<int>(cg_list.size())) {
+                if (cg_list[cg_cursor].unlocked) {
+                    // Enter fullscreen view.
+                    cg_fullscreen = true;
+                    spdlog::info("[CG] view fullscreen: {}", cg_list[cg_cursor].label);
+                }
+            }
+        } else if (mode == RunMode::Music) {
+            // Music Room: ↑↓ navigate the list, Enter/click to play/pause
+            // the selected track, Esc to return. Mouse wheel scrolls.
+            const int wn = app.window().consume_wheel();
+            if (wn != 0 && !music_list.empty()) {
+                const int n = static_cast<int>(music_list.size());
+                if (wn > 0) {
+                    music_scroll = (std::min)(music_scroll + wn, (std::max)(0, n - 12));
+                } else {
+                    music_scroll = (std::max)(0, music_scroll + wn);
+                }
+                if (music_cursor < music_scroll) music_cursor = music_scroll;
+            }
+            if (kb(key_bindings.cancel)) {
+                if (music_playing) {
+                    if (music_bgm_handle != sunset::kInvalidSound) {
+                        app.audio().stop(music_bgm_handle);
+                        app.audio().release(music_bgm_handle);
+                        music_bgm_handle = sunset::kInvalidSound;
+                    }
+                    music_playing = false;
+                    music_paused = false;
+                    music_current_index = -1;
+                }
+                mode = RunMode::MainPage;
+            }
+            if (kb(key_bindings.up) && music_cursor > 0) {
+                --music_cursor;
+                if (music_cursor < music_scroll) music_scroll = music_cursor;
+            }
+            if (kb(key_bindings.down)) {
+                const int n = static_cast<int>(music_list.size());
+                if (music_cursor + 1 < n) {
+                    ++music_cursor;
+                    if (music_cursor >= music_scroll + 12) music_scroll = music_cursor - 11;
+                }
+            }
+            // Hover.
+            {
+                const float F = scene.ui_scale;
+                const float list_x = static_cast<float>(ren.width()) * 0.10f;
+                const float list_w = static_cast<float>(ren.width()) * 0.65f;
+                const float row_h = 44.0f * F;
+                const float start_y = static_cast<float>(ren.height()) * 0.14f;
+                const float hx = app.window().mouse_x();
+                const float hy = app.window().mouse_y();
+                for (int i = music_scroll; i < static_cast<int>(music_list.size()); ++i) {
+                    const float y = start_y + (i - music_scroll) * row_h;
+                    if (y + row_h > static_cast<float>(ren.height()) * 0.85f) break;
+                    if (hx >= list_x && hx <= list_x + list_w && hy >= y && hy <= y + row_h) {
+                        if (hover_active) music_cursor = i;
+                        break;
+                    }
+                }
+            }
+            if (clicked && music_cursor >= 0 &&
+                music_cursor < static_cast<int>(music_list.size())) {
+                // Toggle play/pause for the selected track.
+                const auto& track = music_list[music_cursor];
+                if (music_playing && music_current_index == music_cursor) {
+                    // Toggle pause for the currently playing track.
+                    if (music_paused) {
+                        app.audio().resume_all();
+                        music_paused = false;
+                    } else {
+                        app.audio().pause_all();
+                        music_paused = true;
+                    }
+                } else {
+                    // Stop current and play the new track.
+                    if (music_playing && music_bgm_handle != sunset::kInvalidSound) {
+                        app.audio().stop(music_bgm_handle);
+                        app.audio().release(music_bgm_handle);
+                        music_bgm_handle = sunset::kInvalidSound;
+                    }
+                    music_playing = false;
+                    music_paused = false;
+                    music_current_index = -1;
+                    music_progress = 0.0f;
+                    if (!track.path.empty()) {
+                        // Try loading from archive, then loose file.
+                        if (auto data = res.read(track.path)) {
+                            music_bgm_handle = app.audio().load_mem(data->data(), data->size(), SoundType::BGM);
+                        } else {
+                            music_bgm_handle = app.audio().load(track.path, SoundType::BGM);
+                        }
+                        if (music_bgm_handle != sunset::kInvalidSound) {
+                            app.audio().play(music_bgm_handle, true);
+                            music_playing = true;
+                            music_current_index = music_cursor;
+                        }
+                    }
+                }
+            }
+        } else if (mode == RunMode::Voice) {
+            // Voice Gallery: ↑↓ navigate the list, Enter/click to play the
+            // selected voice clip, Esc to return. Mouse wheel scrolls.
+            const int wn = app.window().consume_wheel();
+            if (wn != 0 && !voice_list.empty()) {
+                const int n = static_cast<int>(voice_list.size());
+                if (wn > 0) {
+                    voice_scroll = (std::min)(voice_scroll + wn, (std::max)(0, n - 12));
+                } else {
+                    voice_scroll = (std::max)(0, voice_scroll + wn);
+                }
+                if (voice_cursor < voice_scroll) voice_cursor = voice_scroll;
+            }
+            if (kb(key_bindings.cancel)) {
+                if (voice_play_handle != sunset::kInvalidSound) {
+                    app.audio().stop(voice_play_handle);
+                    app.audio().release(voice_play_handle);
+                    voice_play_handle = sunset::kInvalidSound;
+                }
+                voice_playing_index = -1;
+                mode = RunMode::MainPage;
+            }
+            if (kb(key_bindings.up) && voice_cursor > 0) {
+                --voice_cursor;
+                if (voice_cursor < voice_scroll) voice_scroll = voice_cursor;
+            }
+            if (kb(key_bindings.down)) {
+                const int n = static_cast<int>(voice_list.size());
+                if (voice_cursor + 1 < n) {
+                    ++voice_cursor;
+                    if (voice_cursor >= voice_scroll + 12) voice_scroll = voice_cursor - 11;
+                }
+            }
+            // Hover.
+            {
+                const float F = scene.ui_scale;
+                const float list_x = static_cast<float>(ren.width()) * 0.10f;
+                const float list_w = static_cast<float>(ren.width()) * 0.65f;
+                const float row_h = 44.0f * F;
+                const float start_y = static_cast<float>(ren.height()) * 0.14f;
+                const float hx = app.window().mouse_x();
+                const float hy = app.window().mouse_y();
+                for (int i = voice_scroll; i < static_cast<int>(voice_list.size()); ++i) {
+                    const float y = start_y + (i - voice_scroll) * row_h;
+                    if (y + row_h > static_cast<float>(ren.height()) * 0.85f) break;
+                    if (hx >= list_x && hx <= list_x + list_w && hy >= y && hy <= y + row_h) {
+                        if (hover_active) voice_cursor = i;
+                        break;
+                    }
+                }
+            }
+            if (clicked && voice_cursor >= 0 &&
+                voice_cursor < static_cast<int>(voice_list.size())) {
+                const auto& entry = voice_list[voice_cursor];
+                if (entry.unlocked && !entry.path.empty()) {
+                    // Stop any currently playing voice.
+                    if (voice_play_handle != sunset::kInvalidSound) {
+                        app.audio().stop(voice_play_handle);
+                        app.audio().release(voice_play_handle);
+                        voice_play_handle = sunset::kInvalidSound;
+                    }
+                    voice_playing_index = -1;
+                    // Play the selected voice clip (non-looping).
+                    if (auto data = res.read(entry.path)) {
+                        voice_play_handle = app.audio().load_mem(data->data(), data->size(), SoundType::Voice);
+                    } else {
+                        voice_play_handle = app.audio().load(entry.path, SoundType::Voice);
+                    }
+                    if (voice_play_handle != sunset::kInvalidSound) {
+                        app.audio().play(voice_play_handle, false);
+                        voice_playing_index = voice_cursor;
+                    }
+                }
+            }
         } else if (mode == RunMode::Story) {
+            // Right-click quick menu: suspend all story input while open.
+            if (quick_menu) {
+                // Esc or right-click dismisses the quick menu.
+                if (kb(key_bindings.cancel) || right_clicked) {
+                    quick_menu = false;
+                }
+                // Quick menu options: Continue, Save, Load, Settings, Back to Title.
+                constexpr int kQuickCount = 5;
+                const std::string kQuickItems[kQuickCount] = {
+                    "继续游戏", "保存游戏", "读取存档", "设置", "返回标题"
+                };
+                // Hover: track which item the mouse is over.
+                constexpr float kQuickBtnW = 200.0f;
+                constexpr float kQuickBtnH = 48.0f;
+                constexpr float kQuickGap  = 8.0f;
+                const float qx = (static_cast<float>(app.window().width()) - kQuickBtnW) / 2.0f;
+                const float qy0 = static_cast<float>(app.window().height()) * 0.30f;
+                int hover = -1;
+                for (int i = 0; i < kQuickCount; ++i) {
+                    const float by = qy0 + static_cast<float>(i) * (kQuickBtnH + kQuickGap);
+                    if (mx >= qx && mx <= qx + kQuickBtnW &&
+                        my >= by && my <= by + kQuickBtnH) {
+                        hover = i;
+                    }
+                }
+                if (hover >= 0 && hover_active) {
+                    // cursor follows hover
+                }
+                if (clicked) {
+                    if (hover >= 0) {
+                        quick_menu = false;
+                        switch (hover) {
+                            case 0:  // 继续游戏
+                                break;
+                            case 1:  // 保存游戏
+                                if (save_enabled) {
+                                    save_slot_cursor = 0;
+                                    overlay_return_to = RunMode::Story;
+                                    mode = RunMode::SaveSlots;
+                                } else {
+                                    scene.toast_text = ui_strings.get("toast.cannot_save");
+                                    scene.toast_timer = 2.0f;
+                                }
+                                break;
+                            case 2:  // 读取存档
+                                mp_slot_cursor = 0;
+                                overlay_return_to = RunMode::Story;
+                                mode = RunMode::LoadSlots;
+                                break;
+                            case 3:  // 设置
+                                mp_settings_cursor = 0;
+                                overlay_return_to = RunMode::Story;
+                                mode = RunMode::Settings;
+                                break;
+                            case 4:  // 返回标题
+                                script.reload();
+                                mp_pending_action.clear();
+                                mode = RunMode::MainPage;
+                                break;
+                        }
+                    } else {
+                        // Click outside the menu dismisses it.
+                        quick_menu = false;
+                    }
+                }
+            } else {
+            // Video skip: advance key or click during OP/ED playback stops
+            // the video immediately and continues the script.
+            if (scene.video_playing) {
+                if (kb_advance() || clicked) {
+                    sunset::video::close_video();
+                    scene.video_playing = false;
+                    if (scene.video_tex != sunset::kInvalidTexture) {
+                        ren.release_texture(scene.video_tex);
+                        scene.video_tex = sunset::kInvalidTexture;
+                    }
+                    script.set_video_ended();
+                }
+            }
             // Esc opens the pause menu at ANY time in the story — both while
             // waiting for an interaction and while a choice is on screen.
             if (kb(key_bindings.cancel)) {
@@ -4415,6 +5247,11 @@ int main(int argc, char** argv) {
                 // works) — and stop at the first unread line (auto-cancels
                 // the toggle), at a menu, or at the script end.
                 if (kb(key_bindings.skip)) scene.skip_active = !scene.skip_active;
+                // Auto mode toggle.
+                if (kb(key_bindings.auto_toggle)) {
+                    auto_mode = !auto_mode;
+                    if (auto_mode) auto_timer = 0.0f;
+                }
                 const bool skip_hold =
                     (key_bindings.skip_hold != 0) &&
                     (GetAsyncKeyState(key_bindings.skip_hold) & 0x8000) != 0;
@@ -4431,6 +5268,23 @@ int main(int argc, char** argv) {
                     } else {
                         scene.skip_active = false;  // unread line → stop
                     }
+                }
+                // Auto mode: automatically advance when the line is fully
+                // streamed in and the auto-timer expires.
+                if (auto_mode && scene.stream_done && !script.fade_active() &&
+                    !script.interaction_waiting()) {
+                    auto_timer += (1.0f / 60.0f);
+                    if (auto_timer >= auto_delay) {
+                        auto_timer = 0.0f;
+                        // Check for menu interaction—auto mode stops at menus.
+                        if (!script.menu_active()) {
+                            script.advance();
+                        } else {
+                            auto_mode = false;  // stop at menus
+                        }
+                    }
+                } else if (!scene.stream_done || script.fade_active()) {
+                    auto_timer = 0.0f;  // reset timer while line is streaming
                 }
                 const bool advance =
                     (key_bindings.advance_click && clicked &&
@@ -4450,7 +5304,6 @@ int main(int argc, char** argv) {
                         script.advance();
                     }
                 }
-            }
             }
         }
         // Phase G2: snapshot the currently visible interaction into the
@@ -4558,6 +5411,198 @@ int main(int argc, char** argv) {
             app.script().tick(1.0 / 60.0);
         }
 
+        // Process CG Gallery commands from Python script.
+        {
+            std::string cg_cmd = app.script().pop_cg_command();
+            if (!cg_cmd.empty()) {
+                if (cg_cmd.find("register:") == 0) {
+                    // Format: "register:label|path"
+                    const std::string payload = cg_cmd.substr(9);
+                    const auto sep = payload.find('|');
+                    if (sep != std::string::npos) {
+                        const std::string label = payload.substr(0, sep);
+                        const std::string image = payload.substr(sep + 1);
+                        // Check if already registered.
+                        bool found = false;
+                        for (auto& e : cg_list) {
+                            if (e.label == label) { found = true; break; }
+                        }
+                        if (!found) {
+                            cg_list.push_back({label, image, false});
+                            spdlog::info("[CG] registered: {} -> {}", label, image);
+                        }
+                    }
+                } else if (cg_cmd.find("unlock:") == 0) {
+                    const std::string label = cg_cmd.substr(7);
+                    for (auto& e : cg_list) {
+                        if (e.label == label) {
+                            e.unlocked = true;
+                            spdlog::info("[CG] unlocked: {}", label);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Process Voice Gallery commands from Python script.
+        {
+            std::string voice_cmd = app.script().pop_voice_gallery_command();
+            if (!voice_cmd.empty()) {
+                if (voice_cmd.find("register:") == 0) {
+                    // Format: "register:label|path"
+                    const std::string payload = voice_cmd.substr(9);
+                    const auto sep = payload.find('|');
+                    if (sep != std::string::npos) {
+                        const std::string label = payload.substr(0, sep);
+                        const std::string path = payload.substr(sep + 1);
+                        bool found = false;
+                        for (auto& e : voice_list) {
+                            if (e.label == label) { found = true; break; }
+                        }
+                        if (!found) {
+                            voice_list.push_back({label, path, false});
+                            spdlog::info("[Voice] registered: {} -> {}", label, path);
+                        }
+                    }
+                } else if (voice_cmd.find("unlock:") == 0) {
+                    const std::string label = voice_cmd.substr(7);
+                    for (auto& e : voice_list) {
+                        if (e.label == label) {
+                            e.unlocked = true;
+                            spdlog::info("[Voice] unlocked: {}", label);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Process Image layer commands from Python script.
+        {
+            std::string img_cmd = app.script().pop_image_command();
+            if (!img_cmd.empty()) {
+                if (img_cmd == "clear") {
+                    scene.image_layers.clear();
+                    spdlog::info("[Image] cleared all layers");
+                } else if (img_cmd.find("remove:") == 0) {
+                    const std::string name = img_cmd.substr(7);
+                    auto it = std::remove_if(scene.image_layers.begin(), scene.image_layers.end(),
+                        [&](const auto& l) { return l.name == name; });
+                    if (it != scene.image_layers.end()) {
+                        scene.image_layers.erase(it, scene.image_layers.end());
+                        spdlog::info("[Image] removed: {}", name);
+                    }
+                } else if (img_cmd.find("show:") == 0) {
+                    // Format: "show:name|path|x|y|w|h|z"
+                    const std::string payload = img_cmd.substr(5);
+                    auto p1 = payload.find('|'); if (p1 == std::string::npos) goto img_done;
+                    auto p2 = payload.find('|', p1+1); if (p2 == std::string::npos) goto img_done;
+                    auto p3 = payload.find('|', p2+1); if (p3 == std::string::npos) goto img_done;
+                    auto p4 = payload.find('|', p3+1); if (p4 == std::string::npos) goto img_done;
+                    auto p5 = payload.find('|', p4+1); if (p5 == std::string::npos) goto img_done;
+                    auto p6 = payload.find('|', p5+1); if (p6 == std::string::npos) goto img_done;
+                    const std::string name = payload.substr(0, p1);
+                    const std::string path = payload.substr(p1+1, p2-p1-1);
+                    const float x = static_cast<float>(std::atof(payload.substr(p2+1, p3-p2-1).c_str()));
+                    const float y = static_cast<float>(std::atof(payload.substr(p3+1, p4-p3-1).c_str()));
+                    const float w = static_cast<float>(std::atof(payload.substr(p4+1, p5-p4-1).c_str()));
+                    const float h = static_cast<float>(std::atof(payload.substr(p5+1, p6-p5-1).c_str()));
+                    const int   z = std::atoi(payload.substr(p6+1).c_str());
+                    // Find or create layer.
+                    auto it = std::find_if(scene.image_layers.begin(), scene.image_layers.end(),
+                        [&](const auto& l) { return l.name == name; });
+                    if (it != scene.image_layers.end()) {
+                        // Update existing layer.
+                        it->path = path;
+                        it->x = x; it->y = y; it->w = w; it->h = h; it->z = z;
+                        it->visible = true;
+                        // Reload texture (mark for re-load).
+                        it->tex = sunset::kInvalidTexture;
+                    } else {
+                        // Add new layer.
+                        Scene::ImageLayer layer;
+                        layer.name = name; layer.path = path;
+                        layer.x = x; layer.y = y; layer.w = w; layer.h = h; layer.z = z;
+                        layer.visible = true;
+                        layer.tex = sunset::kInvalidTexture;
+                        scene.image_layers.push_back(std::move(layer));
+                    }
+                    spdlog::info("[Image] show: {} -> {}", name, path);
+                }
+            }
+            img_done:;
+        }
+
+        // Process Background animation commands from Python script.
+        {
+            std::string bg_cmd = app.script().pop_bg_anim_command();
+            if (!bg_cmd.empty()) {
+                if (bg_cmd.find("pan:") == 0) {
+                    const std::string payload = bg_cmd.substr(4);
+                    auto p1 = payload.find('|'); if (p1 == std::string::npos) goto bg_done;
+                    auto p2 = payload.find('|', p1+1); if (p2 == std::string::npos) goto bg_done;
+                    const float tx = static_cast<float>(std::atof(payload.substr(0, p1).c_str()));
+                    const float ty = static_cast<float>(std::atof(payload.substr(p1+1, p2-p1-1).c_str()));
+                    const float dur = static_cast<float>(std::atof(payload.substr(p2+1).c_str()));
+                    scene.bg_anim.pan_target_x = tx;
+                    scene.bg_anim.pan_target_y = ty;
+                    scene.bg_anim.pan_duration = (dur > 0.0f) ? dur : 1.0f;
+                    scene.bg_anim.pan_timer = 0.0f;
+                    scene.bg_anim.pan_active = true;
+                } else if (bg_cmd.find("zoom:") == 0) {
+                    const std::string payload = bg_cmd.substr(5);
+                    auto p1 = payload.find('|'); if (p1 == std::string::npos) goto bg_done;
+                    const float scale = static_cast<float>(std::atof(payload.substr(0, p1).c_str()));
+                    const float dur = static_cast<float>(std::atof(payload.substr(p1+1).c_str()));
+                    scene.bg_anim.zoom_target = (scale > 0.0f) ? scale : 1.0f;
+                    scene.bg_anim.zoom_duration = (dur > 0.0f) ? dur : 1.0f;
+                    scene.bg_anim.zoom_timer = 0.0f;
+                    scene.bg_anim.zoom_active = true;
+                }
+            }
+            bg_done:;
+        }
+
+        // Process Screen filter commands from Python script.
+        {
+            std::string filter_cmd = app.script().pop_filter_command();
+            if (!filter_cmd.empty()) {
+                if (filter_cmd.find("filter:") == 0) {
+                    const std::string payload = filter_cmd.substr(7);
+                    auto p1 = payload.find('|');
+                    const std::string type = payload.substr(0, p1);
+                    const float intensity = (p1 != std::string::npos)
+                        ? static_cast<float>(std::atof(payload.substr(p1+1).c_str()))
+                        : 1.0f;
+                    if (type == "none")       scene.filter_type = Scene::FilterType::None;
+                    else if (type == "grayscale") scene.filter_type = Scene::FilterType::Grayscale;
+                    else if (type == "sepia")     scene.filter_type = Scene::FilterType::Sepia;
+                    else if (type == "vignette")  scene.filter_type = Scene::FilterType::Vignette;
+                    scene.filter_intensity = std::clamp(intensity, 0.0f, 1.0f);
+                    spdlog::info("[Filter] set: {} (intensity={})", type, scene.filter_intensity);
+                }
+            }
+        }
+
+        // Process Notification commands from Python script.
+        {
+            std::string notify_cmd = app.script().pop_notify_command();
+            if (!notify_cmd.empty()) {
+                if (notify_cmd.find("notify:") == 0) {
+                    const std::string payload = notify_cmd.substr(7);
+                    auto p1 = payload.find('|');
+                    const std::string text = (p1 != std::string::npos) ? payload.substr(0, p1) : payload;
+                    const float dur = (p1 != std::string::npos)
+                        ? static_cast<float>(std::atof(payload.substr(p1+1).c_str()))
+                        : 2.0f;
+                    scene.toast_text = text;
+                    scene.toast_timer = dur;
+                    spdlog::info("[Notify] {}", text);
+                }
+            }
+        }
+
         // Main-page transition: fade in on entry, fade out (to black) before
         // start/quit. Skipped in --shot mode (alpha forced to 1 above).
         if (opt.shot_path.empty()) {
@@ -4591,10 +5636,78 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Video frame decoding (OP/ED playback). Drives the video player
+        // independently of scene rendering. When the video reaches EOS, the
+        // script generator is advanced past the "play_video" yield.
+        if (scene.video_playing && sunset::video::is_open()) {
+            const double frame_dur = 1.0 / scene.video_fps;
+            scene.video_frame_timer += 1.0 / 60.0;  // approximate dt
+            bool eos = false;
+            while (scene.video_frame_timer >= frame_dur && !eos) {
+                scene.video_frame_timer -= frame_dur;
+                std::vector<std::uint8_t> rgba;
+                if (sunset::video::read_frame(rgba)) {
+                    if (scene.video_tex != sunset::kInvalidTexture) {
+                        ren.update_texture_rgba(scene.video_tex, rgba.data());
+                    }
+                } else {
+                    // End of stream or error.
+                    sunset::video::close_video();
+                    scene.video_playing = false;
+                    eos = true;
+                    script.set_video_ended();
+                }
+            }
+        }
+
         ren.begin_frame();
         if (mode == RunMode::MainPage || mode == RunMode::Settings || mode == RunMode::LoadSlots) {
             draw_main_page(ren, scene, mp, ren.width(), ren.height(), scene.ui_scale,
                            mp_clock);
+        } else if (mode == RunMode::CG) {
+            if (cg_fullscreen && cg_cursor >= 0 &&
+                cg_cursor < static_cast<int>(cg_list.size()) &&
+                cg_list[cg_cursor].unlocked && !cg_list[cg_cursor].image.empty()) {
+                // Fullscreen view: load and display the CG image.
+                TextureHandle fs_tex = load_cached(ren, res, cg_fullscreen_tex,
+                    cg_list[cg_cursor].image, cg_fullscreen_last);
+                ren.draw_rect(0, 0, static_cast<float>(ren.width()),
+                              static_cast<float>(ren.height()),
+                              Color::rgba(0, 0, 0, 1));
+                if (fs_tex != sunset::kInvalidTexture) {
+                    ren.draw_texture(fs_tex, 0, 0,
+                                     static_cast<float>(ren.width()),
+                                     static_cast<float>(ren.height()));
+                }
+                // Hint text.
+                const std::string hint = "点击或按 Esc 返回";
+                const float hp = 20.0f * scene.ui_scale;
+                const float hw = ren.text_width(scene.font, hint.c_str(), hp);
+                ren.draw_text(scene.font, hint.c_str(),
+                              (static_cast<float>(ren.width()) - hw) / 2.0f,
+                              static_cast<float>(ren.height()) * 0.94f, hp,
+                              Color::rgba(1, 1, 1, 0.5f));
+            } else {
+                draw_cg_gallery(ren, res, scene, cg_list, cg_cursor, cg_scroll,
+                                ren.width(), ren.height(), scene.ui_scale, false);
+            }
+        } else if (mode == RunMode::Music) {
+            draw_music_room(ren, scene, music_list, music_cursor, music_scroll,
+                            music_playing, music_paused, music_progress,
+                            ren.width(), ren.height(), scene.ui_scale);
+        } else if (mode == RunMode::Voice) {
+            draw_voice_gallery(ren, scene, voice_list, voice_cursor, voice_scroll,
+                               voice_playing_index,
+                               ren.width(), ren.height(), scene.ui_scale);
+        } else if (scene.video_playing) {
+            // OP/ED video playback: draw the video frame full-screen, with
+            // neutral visual filters (no post-processing on the video).
+            ren.set_visual_filters(VisualFilters{});
+            if (scene.video_tex != sunset::kInvalidTexture) {
+                ren.draw_texture(scene.video_tex, 0, 0,
+                                 static_cast<float>(ren.width()),
+                                 static_cast<float>(ren.height()));
+            }
         } else {
             // Story + Pause + SaveSlots all draw the live scene. While paused
             // the scene is FROZEN (frozen=true): no typewriter advance, no orb
@@ -4602,6 +5715,105 @@ int main(int argc, char** argv) {
             const bool frozen = (mode == RunMode::Pause || mode == RunMode::SaveSlots);
             draw_scene(ren, res, scene, script, ren.width(), ren.height(),
                        1.0f / 60.0f, stream_cps, frozen);
+        }
+        // Auto/skip indicator: shown during Story mode when auto or skip is active.
+        if (mode == RunMode::Story) {
+            draw_auto_skip_indicator(ren, scene, auto_mode, settings.skip_mode,
+                                     ren.width(), scene.ui_scale);
+        }
+        // Right-click quick menu overlay.
+        if (mode == RunMode::Story && quick_menu) {
+            constexpr float kQuickBtnW = 200.0f;
+            constexpr float kQuickBtnH = 48.0f;
+            constexpr float kQuickGap  = 8.0f;
+            constexpr int kQuickCount = 5;
+            const std::string kQuickItems[kQuickCount] = {
+                "继续游戏", "保存游戏", "读取存档", "设置", "返回标题"
+            };
+            const Color gold = Color::rgb(1.0f, 0.86f, 0.55f);
+            // Dim background.
+            ren.draw_rect(0.0f, 0.0f, static_cast<float>(ren.width()),
+                          static_cast<float>(ren.height()),
+                          Color::rgba(0.0f, 0.0f, 0.0f, 0.50f));
+            const float qx = (static_cast<float>(ren.width()) - kQuickBtnW) / 2.0f;
+            const float qy0 = static_cast<float>(ren.height()) * 0.30f;
+            // Draw title.
+            const std::string title = "快捷菜单";
+            const float ttlp = 36.0f * scene.ui_scale;
+            const float tw = ren.text_width(scene.font, title.c_str(), ttlp);
+            ren.draw_text(scene.font, title.c_str(),
+                          (static_cast<float>(ren.width()) - tw) / 2.0f,
+                          qy0 - 60.0f * scene.ui_scale, ttlp, gold);
+            // Draw buttons.
+            const float mx = static_cast<float>(app.window().mouse_x());
+            const float my = static_cast<float>(app.window().mouse_y());
+            for (int i = 0; i < kQuickCount; ++i) {
+                const float by = qy0 + static_cast<float>(i) * (kQuickBtnH + kQuickGap);
+                const bool hover = (mx >= qx && mx <= qx + kQuickBtnW &&
+                                    my >= by && my <= by + kQuickBtnH);
+                // Button plate.
+                ren.draw_rect(qx, by, kQuickBtnW, kQuickBtnH,
+                              hover ? Color::rgba(0.24f, 0.16f, 0.42f, 0.90f)
+                                    : Color::rgba(0.10f, 0.10f, 0.18f, 0.80f));
+                // Gold rim for hover.
+                if (hover) {
+                    ren.draw_rect(qx, by, kQuickBtnW, 2.0f * scene.ui_scale, gold);
+                    ren.draw_rect(qx, by + kQuickBtnH - 2.0f * scene.ui_scale,
+                                  kQuickBtnW, 2.0f * scene.ui_scale, gold);
+                }
+                const float lp = 24.0f * scene.ui_scale;
+                const float lw = ren.text_width(scene.font, kQuickItems[i].c_str(), lp);
+                ren.draw_text(scene.font, kQuickItems[i].c_str(),
+                              qx + (kQuickBtnW - lw) / 2.0f,
+                              by + (kQuickBtnH - lp * 0.72f) / 2.0f, lp,
+                              hover ? gold : Color::rgba(1.0f, 1.0f, 1.0f, 0.85f));
+            }
+            // Hint.
+            const std::string hint = "点击选项或按 Esc 关闭";
+            const float hp = 18.0f * scene.ui_scale;
+            const float hw = ren.text_width(scene.font, hint.c_str(), hp);
+            ren.draw_text(scene.font, hint.c_str(),
+                          (static_cast<float>(ren.width()) - hw) / 2.0f,
+                          qy0 + kQuickCount * (kQuickBtnH + kQuickGap) + 20.0f * scene.ui_scale,
+                          hp, Color::rgba(1.0f, 1.0f, 1.0f, 0.5f));
+        }
+        // Screen filter overlay (Story mode only).
+        if (mode == RunMode::Story && scene.filter_type != Scene::FilterType::None) {
+            const int fw = ren.width();
+            const int fh = ren.height();
+            const float fi = scene.filter_intensity;
+            switch (scene.filter_type) {
+            case Scene::FilterType::Grayscale:
+                // Semi-transparent gray overlay to simulate grayscale.
+                ren.draw_rect(0.0f, 0.0f, static_cast<float>(fw), static_cast<float>(fh),
+                              Color::rgba(0.5f, 0.5f, 0.5f, fi * 0.3f));
+                break;
+            case Scene::FilterType::Sepia:
+                // Warm brown overlay for sepia effect.
+                ren.draw_rect(0.0f, 0.0f, static_cast<float>(fw), static_cast<float>(fh),
+                              Color::rgba(0.44f, 0.26f, 0.08f, fi * 0.25f));
+                break;
+            case Scene::FilterType::Vignette:
+                // Dark edges: draw a large semi-transparent rect with a
+                // smaller clear rect in the center (simulated via four rects).
+                {
+                    const float vw = static_cast<float>(fw) * 0.7f;
+                    const float vh = static_cast<float>(fh) * 0.7f;
+                    const float vx = (static_cast<float>(fw) - vw) * 0.5f;
+                    const float vy = (static_cast<float>(fh) - vh) * 0.5f;
+                    const Color vc = Color::rgba(0.0f, 0.0f, 0.0f, fi * 0.35f);
+                    // Top
+                    ren.draw_rect(0.0f, 0.0f, static_cast<float>(fw), vy, vc);
+                    // Bottom
+                    ren.draw_rect(0.0f, vy + vh, static_cast<float>(fw), static_cast<float>(fh) - vy - vh, vc);
+                    // Left
+                    ren.draw_rect(0.0f, vy, vx, vh, vc);
+                    // Right
+                    ren.draw_rect(vx + vw, vy, static_cast<float>(fw) - vx - vw, vh, vc);
+                }
+                break;
+            default: break;
+            }
         }
         if (mode == RunMode::Settings)
             draw_settings_overlay(ren, res, scene, settings, ui_strings, mp_settings_cursor,
@@ -4643,6 +5855,32 @@ int main(int argc, char** argv) {
                           static_cast<float>(ren.width()),
                           static_cast<float>(ren.height()),
                           Color::rgba(0.0f, 0.0f, 0.0f, 1.0f - mp_alpha));
+        }
+        // Update background animation timers.
+        {
+            const float ba_dt = 1.0f / 60.0f;
+            if (scene.bg_anim.pan_active) {
+                scene.bg_anim.pan_timer += ba_dt;
+                const float t = std::min(scene.bg_anim.pan_timer / scene.bg_anim.pan_duration, 1.0f);
+                // Smoothstep interpolation for natural motion.
+                const float s = t * t * (3.0f - 2.0f * t);
+                scene.bg_anim.pan_x = scene.bg_anim.pan_target_x * s;
+                if (t >= 1.0f) {
+                    scene.bg_anim.pan_x = scene.bg_anim.pan_target_x;
+                    scene.bg_anim.pan_y = scene.bg_anim.pan_target_y;
+                    scene.bg_anim.pan_active = false;
+                }
+            }
+            if (scene.bg_anim.zoom_active) {
+                scene.bg_anim.zoom_timer += ba_dt;
+                const float t = std::min(scene.bg_anim.zoom_timer / scene.bg_anim.zoom_duration, 1.0f);
+                const float s = t * t * (3.0f - 2.0f * t);
+                scene.bg_anim.zoom_scale = 1.0f + (scene.bg_anim.zoom_target - 1.0f) * s;
+                if (t >= 1.0f) {
+                    scene.bg_anim.zoom_scale = scene.bg_anim.zoom_target;
+                    scene.bg_anim.zoom_active = false;
+                }
+            }
         }
         // Phase G3: transient toast (quick-save / quick-load feedback),
         // drawn above everything, fading out over the last half second.
@@ -4686,10 +5924,27 @@ int main(int argc, char** argv) {
                 case RunMode::Pause:     mode_name = "Pause";     break;
                 case RunMode::SaveSlots: mode_name = "SaveSlots"; break;
                 case RunMode::Backlog:   mode_name = "Backlog";   break;
+                case RunMode::CG:        mode_name = "CG";        break;
+                case RunMode::Music:     mode_name = "Music";     break;
+                case RunMode::Voice:     mode_name = "Voice";     break;
             }
             draw_debug_hud(ren, scene, script, opt, mode_name, ema_fps);
         }
         ren.end_frame();
+        // Frame rate limiter: when vsync is off, sleep to cap FPS and avoid
+        // burning 100% CPU.  The cap is set in Options (default 60 for --novsync,
+        // overridable via --fps N; 0 = unlimited).
+        if (opt.fps_cap > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto elapsed = std::chrono::duration<double, std::milli>(
+                now - last_frame_end).count();
+            const double target_ms = 1000.0 / opt.fps_cap;
+            if (elapsed < target_ms) {
+                const int sleep_ms = static_cast<int>(target_ms - elapsed);
+                if (sleep_ms > 0) Sleep(static_cast<DWORD>(sleep_ms));
+            }
+            last_frame_end = std::chrono::steady_clock::now();
+        }
         // Phase G3.1: after the frame is presented, if a save was confirmed
         // this frame, capture it as the slot thumbnail. The back buffer holds
         // the just-presented CLEAN scene (the SaveSlots overlay was skipped
@@ -4709,21 +5964,26 @@ int main(int argc, char** argv) {
             }
             scene.thumb_tex.erase(slot);  // evict the stale cached texture
         }
-        } catch (const std::exception& e) {
-            spdlog::critical("[Loop] C++ exception at frame {}: {}", frames, e.what());
-            throw;
-        } catch (...) {
-            spdlog::critical("[Loop] unknown exception at frame {}", frames);
-            throw;
-        }
         ++frames;
         mp_clock += 1.0f / 60.0f;
 
         // Screenshot mode: auto-advance the script so later frames show later
-        // dialogue/menu states. Skipped while paused (the pause menu verifies
-        // the overlay itself — the story behind it stays frozen).
+        // dialogue/menu states. Also auto-skips OP/ED videos.
+        // Skipped while paused (the pause menu verifies the overlay itself —
+        // the story behind it stays frozen).
         if (!opt.shot_path.empty() && mode == RunMode::Story) {
-            if (frames % 20 == 0 && script.interaction_waiting() &&
+            if (scene.video_playing) {
+                // Auto-skip the video after a few frames.
+                if (frames > 10) {
+                    sunset::video::close_video();
+                    scene.video_playing = false;
+                    if (scene.video_tex != sunset::kInvalidTexture) {
+                        ren.release_texture(scene.video_tex);
+                        scene.video_tex = sunset::kInvalidTexture;
+                    }
+                    script.set_video_ended();
+                }
+            } else if (frames % 20 == 0 && script.interaction_waiting() &&
                 !script.fade_active()) {
                 if (script.menu_active()) {
                     const int n = static_cast<int>(script.menu_choices().size());
@@ -4784,4 +6044,6 @@ int main(int argc, char** argv) {
     // bypass it deliberately — all engine resources are already released.
     ExitProcess(0);
     return 0;
-}
+    }  // close while loop
+}  // close if-else chain
+}  // close main

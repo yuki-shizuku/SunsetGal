@@ -77,6 +77,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (self) { self->on_button_down(); self->on_click(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)); }
             return 0;
 
+        case WM_RBUTTONDOWN:
+            if (self) self->on_right_click(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            return 0;
+
         case WM_LBUTTONUP:
             if (self) self->on_button_up();
             return 0;
@@ -137,6 +141,7 @@ struct Window::Impl {
     RECT         saved_rect{0, 0, 0, 0};
     std::vector<int>                    key_queue;    // WM_KEYDOWN vk codes
     std::vector<std::pair<int, int>>    click_queue;  // WM_LBUTTONDOWN (x, y)
+    std::vector<std::pair<int, int>>    right_click_queue;  // WM_RBUTTONDOWN (x, y)
     int                                 mouse_x = 0;   // last WM_MOUSEMOVE
     int                                 mouse_y = 0;
     bool                                mouse_down = false;  // left button held
@@ -338,6 +343,10 @@ void Window::on_click(int x, int y) {
     if (impl_) impl_->click_queue.emplace_back(x, y);
 }
 
+void Window::on_right_click(int x, int y) {
+    if (impl_) impl_->right_click_queue.emplace_back(x, y);
+}
+
 bool Window::pop_click(int& out_x, int& out_y) {
     if (!impl_ || impl_->click_queue.empty()) return false;
     const auto [x, y] = impl_->click_queue.front();
@@ -347,8 +356,17 @@ bool Window::pop_click(int& out_x, int& out_y) {
     return true;
 }
 
+bool Window::pop_right_click(int& out_x, int& out_y) {
+    if (!impl_ || impl_->right_click_queue.empty()) return false;
+    const auto [x, y] = impl_->right_click_queue.front();
+    impl_->right_click_queue.erase(impl_->right_click_queue.begin());
+    out_x = x;
+    out_y = y;
+    return true;
+}
+
 void Window::clear_clicks() {
-    if (impl_) impl_->click_queue.clear();
+    if (impl_) { impl_->click_queue.clear(); impl_->right_click_queue.clear(); }
 }
 
 void Window::on_mouse_move(int x, int y) {

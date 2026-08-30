@@ -257,6 +257,43 @@ public:
     float char_pos_y() const;
     float char_pos_h() const;
 
+    // ---- Video playback (OP/ED) -------------------------------------------
+    // Video command queue: "play:/path" / "stop" / "".
+    std::string pop_video_command();
+    // True while a video is being decoded by the runtime.
+    bool video_playing() const;
+    // Called by the runtime when the video reaches end-of-stream, so the
+    // script generator can advance past the "play_video" yield.
+    void set_video_ended();
+
+    // ---- CG Gallery / Music Room commands ---------------------------------
+    // Returns "register:label|path" / "unlock:label" / "" and clears the cmd.
+    std::string pop_cg_command();
+    // Voice Gallery command (sg.voice_register / sg.voice_unlock).
+    std::string pop_voice_gallery_command();
+
+    // ---- Image layer commands ----------------------------------------------
+    // Returns "show:name|path|x|y|w|h|z" / "remove:name" / "clear" / "".
+    std::string pop_image_command();
+
+    // ---- Background animation commands -------------------------------------
+    // Returns "pan:x|y|dur" / "zoom:scale|dur" / "".
+    std::string pop_bg_anim_command();
+
+    // ---- Screen filter commands --------------------------------------------
+    // Returns "filter:type|intensity" / "".
+    std::string pop_filter_command();
+
+    // ---- Notification commands ---------------------------------------------
+    // Returns "notify:text|duration" / "".
+    std::string pop_notify_command();
+
+    // ---- Visited label tracking (synchronous, no queue) --------------------
+    // True if the label was reached during normal play (not replay).
+    bool is_label_visited(const std::string& label) const;
+    // Number of times the label was reached during normal play.
+    int  label_visit_count(const std::string& label) const;
+
 private:
     std::unique_ptr<ScriptHostImpl> impl_;
 };
